@@ -11112,6 +11112,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<button class="wbs-sess-bbtn" type="button" id="wbs-sess-import" title="从加密文件导入会话">' + IMPORT_ICON + '<span>导入</span></button>' +
         '<button class="wbs-sess-bbtn" type="button" id="wbs-sess-duplicates" title="检查重复同步副本">重复副本</button>' +
         '<button class="wbs-sess-bbtn" type="button" id="wbs-sess-purge" title="永久清理官方客户端已标记删除的会话">清理已删除</button>' +
+        '<button class="wbs-sess-bbtn" type="button" id="wbs-sess-refresh" title="重新读取会话列表">刷新</button>' +
         '<span class="wbs-sess-count" id="wbs-sess-count"></span>' +
         '<div class="wbs-sess-batchbar" id="wbs-sess-batchbar" style="display:none">' +
         '<button class="wbs-sess-bbtn wbs-sess-check-all" type="button" id="wbs-sess-check-all">全选</button>' +
@@ -11355,10 +11356,20 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         updateSessCount();
       }).catch(function (e) {
         if (!silent && alive && serial === sessionsState.readSerial) {
-          var needsReconnect = !!(e && e.payload && e.payload.needsClientReconnect);
+          var failure = (e && e.payload) || {};
+          var needsReconnect = !!failure.needsClientReconnect;
+          var unreadable = failure.sessionDbUnreadable === true;
+          // 库暂时读不到时不要把已有列表清空：用户会以为会话被删光了。
+          if (unreadable && (sessionsState.list || []).length) {
+            toast('会话数据库暂时无法读取，已保留上次结果', true, root);
+            return;
+          }
           listEl.innerHTML = '<div class="wbs-empty">会话加载失败: ' + esc(e.message || e) +
             (needsReconnect ? '<br><button class="wbs-btn" id="wbs-sess-reconnect" type="button">重启客户端并恢复连接</button>' : '') +
+            (unreadable ? '<br><button class="wbs-btn" id="wbs-sess-retry" type="button">重试</button>' : '') +
             '</div>';
+          var retryBtn = listEl.querySelector('#wbs-sess-retry');
+          if (retryBtn) retryBtn.addEventListener('click', function () { loadSessions(); });
           var reconnectBtn = listEl.querySelector('#wbs-sess-reconnect');
           if (reconnectBtn) reconnectBtn.addEventListener('click', function () {
             if (!window.confirm('将重启客户端以恢复调试连接，未保存的编辑内容可能丢失。继续？')) return;
@@ -12335,7 +12346,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // 批量模式保留顶部筛选和工具栏，禁用控件并在下方显示批量操作。
     function setSessBatchBar(on) {
       var bar = sessionsPane.querySelector('#wbs-sess-batchbar');
-      sessionsPane.querySelectorAll('.wbs-sess-filters button,.wbs-sess-filters select,#wbs-sess-batch,#wbs-sess-import,#wbs-sess-duplicates,#wbs-sess-purge,#wbs-sess-search,#wbs-sess-search-clear').forEach(function (control) {
+      sessionsPane.querySelectorAll('.wbs-sess-filters button,.wbs-sess-filters select,#wbs-sess-batch,#wbs-sess-import,#wbs-sess-duplicates,#wbs-sess-purge,#wbs-sess-refresh,#wbs-sess-search,#wbs-sess-search-clear').forEach(function (control) {
         control.disabled = !!on;
       });
       updateAutoCopyAllButton();
@@ -12588,6 +12599,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (duplicatesBtn) duplicatesBtn.addEventListener('click', openSessionDuplicatesModal);
       var purgeBtn = sessionsPane.querySelector('#wbs-sess-purge');
       if (purgeBtn) purgeBtn.addEventListener('click', openPurgeDeletedModal);
+      // 空态提示让用户“点上方刷新”：这里必须真的有个能点的刷新按钮。
+      var refreshBtn = sessionsPane.querySelector('#wbs-sess-refresh');
+      if (refreshBtn) refreshBtn.addEventListener('click', function () {
+        if (sessionsState.loading) return;
+        loadSessions();
+      });
       // 删除选中（批量栏按钮）：直接弹删除确认框（真实删除，弹窗内已警示不可恢复）
       var delBtn = sessionsPane.querySelector('#wbs-sess-delete');
       if (delBtn) {

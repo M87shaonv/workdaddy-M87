@@ -250,7 +250,7 @@ const { createCodeBuddyNative } = require('./codebuddy-native.js');
 const { recoverNativeSession } = require('./codebuddy-native-recovery.js');
 const { createCodeBuddySessionStore } = require('./codebuddy-session-store.js');
 const { classifyTarget, looksLikeWbFamilyTarget, isTargetForProfile, selectPageTarget, selectIdeTargets } = require('./cdp-targets.js');
-const { createSessionDb, normalizeSessionIdBatch, parameterCount, SESSION_DB_MISSING } = require('./session-db.js');
+const { createSessionDb, normalizeSessionIdBatch, parameterCount, SESSION_DB_MISSING, SESSION_DB_UNREADABLE } = require('./session-db.js');
 const { createDirtyIndex } = require('./session-dirty.js');
 const {
   createEncryptedExport,
@@ -626,8 +626,8 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 // #507: explicit cleanup of old Windows client temp files, only before a verified cold launch.
 // 1.2.81：在共享目标分支加入视频壁纸及失败重试、主题路径边界修复。
 // 1.2.85：成长计划连续登录奖励支持在面板内直接领取到对应账号。
-const DAEMON_VERSION = '5.2.0.8';
-const DAEMON_BUILD_ID = 'release-5.2.0.8-official-space-groups';
+const DAEMON_VERSION = '5.2.0.9';
+const DAEMON_BUILD_ID = 'release-5.2.0.9-official-space-groups';
 // 进程启动时刻：面板重启等待用它和 pid 一起判断「服务确实换了一个进程」。
 // 只比版本号会在同版本重建包（版本号不变）时永远判不出结果。
 const DAEMON_STARTED_AT = Date.now();
@@ -15997,6 +15997,18 @@ function handleApi(req, res) {
             hint: '还没有找到会话数据：宿主客户端首次保存会话后会自动生成会话数据库，生成后点上方刷新即可。',
           });
         }
+        // 库存在、只是此刻读不到（被占用 / 权限 / 句柄耗尽）。这跟“没有会话”
+        // 是两件事：必须报错并允许重试，否则面板又把故障画成空态。
+        if (e && e.code === SESSION_DB_UNREADABLE) {
+          log('[sessions] 会话数据库暂时无法读取 errno=' + (e.errno || '-') + ': ' + (e.dbPath || ''));
+          return json(res, 503, {
+            ok: false,
+            sessionDbUnreadable: true,
+            sessionDbPath: e.dbPath || '',
+            error: '会话数据库暂时无法读取（' + (e.errno || '文件被占用') + '），请稍后重试',
+            retryable: true,
+          });
+        }
         // CodeDaddy 的会话列表依赖客户端调试连接。调试端口在官方自动更新后
         // 可能丢失，此时必须明确提示「客户端连接不可用」，而不是让面板显示
         // 一个无法解释的 500 或误以为会话被删光。
@@ -16094,6 +16106,14 @@ function handleApi(req, res) {
         // 宿主会话库尚未生成时筛选器应当为空，而不是把 500 抛给面板。
         if (e && e.code === SESSION_DB_MISSING) {
           return json(res, 200, { ok: true, workspaces: [], sessionDbMissing: true });
+        }
+        if (e && e.code === SESSION_DB_UNREADABLE) {
+          return json(res, 503, {
+            ok: false,
+            sessionDbUnreadable: true,
+            error: '会话数据库暂时无法读取（' + (e.errno || '文件被占用') + '），请稍后重试',
+            retryable: true,
+          });
         }
         return json(res, 500, { ok: false, error: e.message });
       });

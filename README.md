@@ -6,7 +6,7 @@ WorkBuddy / CodeBuddy 桌面端增强助手修复更新分支，一套运行时�
 
 - 项目仓库：https://github.com/M87shaonv/workdaddy-M87
 - 上游状态：原上游仓库已不可用，本仓库为独立维护分支。
-- 当前版本：`5.2.0.8`（`DAEMON_BUILD_ID = release-5.2.0.8-official-space-groups`）
+- 当前版本：`5.2.0.9`（`DAEMON_BUILD_ID = release-5.2.0.9-official-space-groups`）
 - 产品矩阵（`scripts/profiles.js` 的 `BUILD_PRODUCTS`，四项固定）：`workbuddy-cn` → WorkDaddy、`workbuddy-ai` → WorkDaddy AI、`codebuddy-cn` → CodeDaddy CN、`codebuddy-intl` → CodeDaddy
 - 源码目录：`scripts/`（纯 Node.js / 浏览器 JavaScript，无构建期打包）
 - 平台：Windows 10/11（当前维护重点）；macOS / Linux 脚本保留
@@ -70,7 +70,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-powershell.ps1
 powershell -File scripts/build-windows-native.ps1
 
 # 四个产品全量构建（需要 Git Bash、Inno Setup 6、Python、Go）
-powershell -File scripts/build-win-release.ps1 -Version 5.2.0.8
+powershell -File scripts/build-win-release.ps1 -Version 5.2.0.9
 
 # 只打一个产品的便携包（不清理 release/，避免删掉其它产品的产物）
 WORKDADDY_BUILD_PROFILE=codedaddycn bash scripts/build-win-zip.sh
@@ -93,7 +93,7 @@ node scripts/check-test-inventory.js
 node --test --test-timeout=120000 scripts/test/*.test.js
 ```
 
-当前基线：**249 项测试 / 28 个测试文件**。只有 `scripts/test/` 顶层的 `*.test.js` 会被流水线收集，子目录或其它位置的测试视为未覆盖；`check-test-inventory.js` 会直接拦下这类孤岛测试。
+当前基线：**252 项测试 / 28 个测试文件**。只有 `scripts/test/` 顶层的 `*.test.js` 会被流水线收集，子目录或其它位置的测试视为未覆盖；`check-test-inventory.js` 会直接拦下这类孤岛测试。
 
 推送前可在本地启用同一套门禁，测试不通过会直接中止 `git push`：
 
