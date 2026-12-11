@@ -111,7 +111,7 @@ const {
   parseCimProcessResult,
   parseCimProcessResultDetailed,
   resolveWindowsExecutable,
-  sameWindowsPath,
+  sameWindowsInstall,
   selectRunningProfileBinary,
   selectPreferredDiscoveredBinary,
 } = require('./windows-process-boundary.js');
@@ -5320,7 +5320,10 @@ function safeClientRunning() {
     });
     if (result.error || result.status === null) return null;
     return result.status === 0;
-  } catch (_) {
+  } catch (error) {
+    // 排查用：探测失败的原因必须留痕，否则恢复备份等破坏性路径只会显示
+    // 「无法确认 WorkBuddy 是否在运行」，完全看不出是进程枚举还是路径解析失败。
+    log('[running] 无法确认客户端运行状态: ' + ((error && error.message) || error));
     return null;
   }
 }
@@ -5690,14 +5693,15 @@ function resolveWorkBuddyBinary() {
     throw new Error('WBSWITCH_WORKBUDDY_BIN 不是可验证的当前 profile 主程序；登录信息未修改');
   }
   if (envBin) {
-    if (runningBin && !sameWindowsPath(runningBin, envBin)) {
+    // 官方安装版的启动桩与 versions/<版本>/ 实体进程属于同一次安装，
+    // 这里按“同一安装”比较，不能要求可执行文件目录完全相等。
+    if (runningBin && !sameWindowsInstall(runningBin, envBin)) {
       throw new Error('检测到当前 profile 正从另一安装目录运行，登录信息未修改');
     }
     return (wbBinaryCache = envBin);
   }
   if (configuredBin) {
-    const sameConfiguredInstall = runningBin && PROFILE_BINARY_NAMES.has(path.win32.basename(runningBin).toLowerCase()) &&
-      sameWindowsPath(path.win32.dirname(runningBin), path.win32.dirname(configuredBin));
+    const sameConfiguredInstall = runningBin && sameWindowsInstall(runningBin, configuredBin);
     if (runningBin && !sameConfiguredInstall) {
       throw new Error('检测到当前 profile 正从另一安装目录运行，登录信息未修改');
     }
@@ -5833,7 +5837,10 @@ function verifiedWindowsWorkBuddyProcesses(binary) {
   // 退出/重启/替换等破坏性路径都依赖本函数：枚举不完整时必须失败关闭。
   assertProcessEnumerationComplete(enumeration);
   const verified = filterVerifiedWindowsProcesses(
-    binary, enumeration.processes, fs.realpathSync.native, PROFILE.customTarget ? PROFILE_BINARY_NAMES : null
+    // 进程名白名单必须始终传入：官方安装版的实体进程是 WorkBuddy-app.exe，
+    // 只把白名单留给 customTarget 会让 official profile 拿不到它，验证层直接
+    // 丢光合法进程并抛「但没有进程属于已验证安装目录」。
+    binary, enumeration.processes, fs.realpathSync.native, PROFILE_BINARY_NAMES
   );
   if (enumeration.processes.length !== verified.length) {
     throw new Error('存在当前 profile 进程，但没有进程属于已验证安装目录；登录信息未修改');
