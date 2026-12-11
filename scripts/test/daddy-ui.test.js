@@ -269,3 +269,13 @@ test('小窗能缩到很小，窄窗内容按容器宽度收口', () => {
   assert.doesNotMatch(injectSource, /maxHeight: Math\.max\(240,/, '高度不再保底 240');
   assert.match(injectSource, /maxHeight: Math\.max\(140,/, '高度下限收到 140');
 });
+
+// issue #44 的反馈称「inject.js 漏掉 LOGOUT_SVG，导致注入脚本整体抛错、机器人点不了」。
+// 打包期品牌化只替换文案、不会删常量；这里锁住「先声明后引用」，
+// 避免以后重构账号页时把唯一一处图标定义丢掉，整段注入在 build 阶段直接抛错。
+test('账号页「登录新账号」图标的常量必须先声明再引用', () => {
+  const declaration = injectSource.indexOf('var LOGOUT_SVG =');
+  const usage = injectSource.indexOf("+ LOGOUT_SVG + '<span>登录新账号</span>");
+  assert.ok(declaration > 0, 'LOGOUT_SVG 必须在 inject.js 内声明');
+  assert.ok(usage > declaration, 'LOGOUT_SVG 必须先声明、后引用，不能依赖运行期提升');
+});

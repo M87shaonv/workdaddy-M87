@@ -170,3 +170,19 @@ test('面板打开时顶栏拖动区必须变可点，点面板上方空白也�
   assert.match(injectSource, /listen\(document, 'pointerdown', closePanelOnOutsidePointerDown, true\)/,
     '点面板外关闭要走 document 捕获阶段');
 });
+
+// 悬浮机器人、面板与「停止运行」按钮都必须退出宿主的窗口拖拽区。
+// 历史缺陷（issue #44）：WorkBuddy 新版本把聊天区域整体标成 -webkit-app-region:drag，
+// 处在这片区域里的元素按下会被窗口拖动接管，鼠标事件根本到不了 DOM——机器人图标
+// 看起来还在，但怎么点都没反应。同一次修复已经给输入工具条的「上下文」入口加过
+// no-drag（986bee2），浮层这几个顶层容器同样要显式声明。
+test('悬浮机器人、面板与停止按钮必须退出宿主窗口拖拽区', () => {
+  ['.wbs-root', '.wbs-fab', '.wbs-panel'].forEach((selector) => {
+    const rule = cssRule(selector);
+    assert.match(rule, /-webkit-app-region:no-drag/, `${selector} 必须声明 -webkit-app-region:no-drag，否则点击会被窗口拖动吞掉`);
+    assert.match(rule, /app-region:no-drag/, `${selector} 需要标准属性兜底`);
+  });
+  // 停止按钮有多条同前缀规则（含机器人配色），按「定位 + no-drag」定位到主规则。
+  assert.match(injectSource, /\.wbs-automation-stop\{position:fixed;z-index:2147483647;-webkit-app-region:no-drag;app-region:no-drag;/,
+    '.wbs-automation-stop 必须声明 no-drag，否则停止按钮在拖拽区里点不动');
+});
