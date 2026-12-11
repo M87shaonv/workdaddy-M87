@@ -199,6 +199,54 @@ test('本产品账号池 uid 列表只认合法文件名', () => {
   assert.deepEqual(bridge.listLocalAccountIds(dir).sort(), [UID_A, UID_B].sort());
 });
 
+// issue #37：国际版与国内版是两套官方登录体系（.ai / .cn 签发域不同），
+// 跨区备份既刷新不了也不能用于切换，所以「互通」只能发生在同区域产品之间。
+test('账号互通只列同区域账号，跨区备份不出现', () => {
+  const current = dataDir('current9');
+  const sameRegion = dataDir('same9');
+  const otherRegion = dataDir('intl9');
+  writeAccount(sameRegion, UID_A);
+  writeAccount(otherRegion, UID_B);
+  const result = bridge.listBridgeAccounts({
+    currentProfileId: 'workbuddy-cn',
+    profileIds: ['workbuddy-cn', 'codebuddy-cn', 'workbuddy-ai', 'codebuddy-intl'],
+    dataDirOf: (id) => ({
+      'workbuddy-cn': current, 'codebuddy-cn': sameRegion,
+      'workbuddy-ai': otherRegion, 'codebuddy-intl': otherRegion,
+    }[id]),
+    regionOf: (id) => ({
+      'workbuddy-cn': 'cn', 'codebuddy-cn': 'cn',
+      'workbuddy-ai': 'intl', 'codebuddy-intl': 'intl',
+    }[id]),
+  });
+  assert.deepEqual(result.accounts.map((item) => item.uid), [UID_A], '只保留同区域账号');
+  assert.equal(result.accounts[0].sourceProfile, 'codebuddy-cn');
+});
+
+test('跨区导入必须直接拒绝，不能把用不了的凭据写进账号池', async () => {
+  const current = dataDir('current11');
+  const other = dataDir('other11');
+  writeAccount(other, UID_A);
+  const regionOf = (id) => ({ 'workbuddy-cn': 'cn', 'workbuddy-ai': 'intl' }[id]);
+  await assert.rejects(bridge.importBridgeAccount({
+    uid: UID_A,
+    sourceProfile: 'workbuddy-ai',
+    currentProfileId: 'workbuddy-cn',
+    dataDirOf: (id) => (id === 'workbuddy-cn' ? current : other),
+    regionOf,
+  }), /仅支持同区域账号互通/);
+  assert.ok(!fs.existsSync(path.join(current, 'accounts', UID_A + '.info')), '拒绝后不能留下任何副本');
+  // 同区域仍然放行，避免把正常的 CN↔CN 也一起挡掉。
+  const imported = await bridge.importBridgeAccount({
+    uid: UID_A,
+    sourceProfile: 'codebuddy-cn',
+    currentProfileId: 'workbuddy-cn',
+    dataDirOf: (id) => (id === 'workbuddy-cn' ? current : other),
+    regionOf: (id) => ({ 'workbuddy-cn': 'cn', 'codebuddy-cn': 'cn' }[id]),
+  });
+  assert.equal(imported.imported, true);
+});
+
 test('一键导入只处理本产品没有的账号，逐个刷新，单个续期失败不影响后续', async () => {
   const current = dataDir('current9');
   const other = dataDir('other9');

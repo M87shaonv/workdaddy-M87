@@ -16896,6 +16896,8 @@ function handleApi(req, res) {
         currentProfileId: PROFILE.id,
         profileIds: Object.keys(PROFILES),
         dataDirOf,
+        // 国内版与国际版登录体系不同：只列同区域账号，避免导入后永远切不过去。
+        regionOf: (id) => (getProfile(id) || {}).region,
         decrypt: wdCompatDecryptAuthJson,
         text: wdCompatText,
       });
@@ -16928,6 +16930,7 @@ function handleApi(req, res) {
           sourceProfile: body && body.sourceProfile,
           currentProfileId: PROFILE.id,
           dataDirOf,
+          regionOf: (id) => (getProfile(id) || {}).region,
           refresh: async (id) => {
             const refreshed = await refreshAccountBackupToken(id, { force: true });
             return !!(refreshed && refreshed.refreshed === true && refreshed.persisted === true);
@@ -16957,6 +16960,7 @@ function handleApi(req, res) {
           currentProfileId: PROFILE.id,
           profileIds: Object.keys(PROFILES),
           dataDirOf,
+          regionOf: (id) => (getProfile(id) || {}).region,
           decrypt: wdCompatDecryptAuthJson,
           text: wdCompatText,
           refresh: async (id) => {

@@ -14,6 +14,20 @@ const { accountIdentity } = require('./account-identity');
 
 const UID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
+// 国内版（cn）与国际版（intl）是两套官方登录体系：token 签发域不同，
+// 备份既不能在本产品刷新，也不能用于切换。账号池互通只允许同区域产品之间进行；
+// regionOf 缺省时保持旧行为，便于只关心文件读写的调用方复用。
+function profileRegion(regionOf, profileId) {
+  if (typeof regionOf !== 'function') return '';
+  try { return String(regionOf(profileId) || ''); } catch (_) { return ''; }
+}
+
+function isCrossRegion(regionOf, currentProfileId, otherProfileId) {
+  const current = profileRegion(regionOf, currentProfileId);
+  const other = profileRegion(regionOf, otherProfileId);
+  return !!(current && other && current !== other);
+}
+
 function accountDir(dataDir) {
   return path.join(dataDir, 'accounts');
 }
@@ -59,6 +73,8 @@ function listBridgeAccounts(options = {}) {
   const errors = [];
   for (const profileId of profileIds) {
     if (!profileId || profileId === currentProfileId) continue;
+    // 跨区账号不可用：不列出来，用户就不会导入一份永远登录不上的备份。
+    if (isCrossRegion(options.regionOf, currentProfileId, profileId)) continue;
     const dir = accountDir(dataDirOf(profileId));
     let names;
     try { names = fs.readdirSync(dir); } catch (_) { continue; }
@@ -104,6 +120,10 @@ async function importBridgeAccount(options = {}) {
   const id = String(uid || '');
   if (!UID_RE.test(id)) throw new Error('账号标识无效');
   if (!sourceProfile || !currentProfileId || sourceProfile === currentProfileId) throw new Error('源产品无效');
+  // 直接调用导入接口时也要拦一次：跨区备份写进本产品账号池只会多一个切不过去的账号。
+  if (isCrossRegion(options.regionOf, currentProfileId, sourceProfile)) {
+    throw new Error('仅支持同区域账号互通：国内版与国际版的登录互不通用');
+  }
   if (typeof dataDirOf !== 'function') throw new Error('账号互通导入缺少数据目录解析');
   const sourceFile = path.join(accountDir(dataDirOf(sourceProfile)), id + '.info');
   let content;
@@ -176,6 +196,7 @@ async function importAllBridgeAccounts(options = {}) {
         sourceProfile: item.sourceProfile,
         currentProfileId,
         dataDirOf,
+        regionOf: options.regionOf,
         refresh: options.refresh,
       });
     } catch (error) {

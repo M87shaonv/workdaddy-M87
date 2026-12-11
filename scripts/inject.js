@@ -4184,6 +4184,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '复制中…': 'Copying…',
     '积分不足时自动切换账号，不发送任何消息': 'Switch accounts automatically when credits run out; no messages are sent',
     '从其他产品导入已登录账号': 'Import signed-in accounts from other products', '账号互通': 'Account bridge',
+    '仅同区域账号互通，国内版之间或国际版之间可以互相导入': 'Only accounts from the same region can be imported; domestic and international sign-ins are separate',
     '官方客户端版本 {version}': 'Client version {version}',
     // —— 品牌动态句（宿主官方名/产品名在运行时拼接，词典只留 {brand}/{product} 占位）——
     '已创建新会话，{brand} 完成后任务会自动出现': 'New session created; the task appears automatically when {brand} finishes',
@@ -14827,7 +14828,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       mask.id = 'wbs-account-bridge-mask';
       mask.innerHTML = '<div class="wbs-modal wbs-account-bridge-modal" role="dialog" aria-modal="true" aria-labelledby="wbs-account-bridge-title">' +
         '<div class="wbs-modal-title" id="wbs-account-bridge-title">从其他产品导入账号</div>' +
-        '<div class="wbs-modal-body"><div class="wbs-pcard-sub" data-bridge-status>正在读取</div>' +
+        '<div class="wbs-modal-body"><div class="wbs-pcard-sub">仅同区域账号互通，国内版之间或国际版之间可以互相导入</div>' +
+        '<div class="wbs-pcard-sub" data-bridge-status>正在读取</div>' +
         '<div class="wbs-account-bridge-list"></div></div>' +
         '<div class="wbs-modal-actions"><button class="wbs-modal-btn wbs-modal-ok" type="button" data-bridge-all hidden>全部导入</button>' +
         '<button class="wbs-modal-btn" type="button" data-bridge-close>关闭</button></div></div>';
