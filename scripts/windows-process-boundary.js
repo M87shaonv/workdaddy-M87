@@ -14,10 +14,19 @@ function currentAppName(profileId) {
   return profile.appName;
 }
 
+// Electron 版的真实进程是同目录的 <产品>-app.exe（WorkBuddy.exe 只是启动桩，
+// 不持有窗口也不响应 CDP）。这份家族名单决定“哪些可执行文件允许进入退出/重启/
+// 切号等破坏性路径”，必须覆盖 profiles.js binaryNames 里的全部实体进程名。
+// 漏掉 -app 变体时 filterVerifiedWindowsProcesses 会抛
+// "Expected executable is not a WorkBuddy-family binary"，而 safeClientRunning()
+// 会把它吞成 null，于是「一键恢复」只能回 409「无法确认客户端进程状态」。
 const ALLOWED_WORKBUDDY_PROCESS_NAMES = new Set([
   'workbuddy.exe',
+  'workbuddy-app.exe',
   'workbuddyai.exe',
+  'workbuddyai-app.exe',
   'codebuddy.exe',
+  'codebuddy cn.exe',
 ]);
 
 function detectWindowsPrivilege(run = spawnSync) {

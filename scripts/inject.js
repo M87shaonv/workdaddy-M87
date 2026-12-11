@@ -5008,6 +5008,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       userPlaced: false,
       hoverTimer: null,
       closeTimer: null,
+      // 主题样式面板：闲置收起计时 + 最后一次「面板内操作」的时间戳。
+      // 切换样式会重写面板 DOM，指针下的节点被换掉、:hover 会闪断，
+      // 所以判「用户还在挑」只看这个时间戳，不看 hover。
+      stylePanelTimer: null,
+      stylePanelTouchedAt: 0,
+      // 指针离开面板的时刻：离开满 STYLE_PANEL_LEAVE_MS 也算「停止操作」。
+      stylePanelLeftAt: 0,
       restoringUsageFocus: false,
       state: null,
       messages: null,
@@ -7476,9 +7483,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         conversationUsage.interactionKind = '';
         // 样式面板挂在 body 上、层级比小窗高：拖动开始时先收起它，
         // 免得下一拍重新定位时又盖到标题栏上抢走按下。
-        if (conversationUsage.sliderConfig && !conversationUsage.sliderConfig.hidden) {
-          conversationUsage.sliderConfig.hidden = true;
-        }
+        hideUsageSliderConfig();
         // 起点取布局坐标（computed left/top 不受动画或主题 transform 影响），
         // rect 只做兜底；这样动画还没结束就抓取也不会先跳一下。
         popover.classList.add('is-dragging');
@@ -8025,14 +8030,111 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       panel.style.left = box.left + 'px';
       panel.style.top = box.top + 'px';
     }
+    // ──「主题样式」面板的生命周期：挑的时候常驻，停下来才收 ──
+    // 交互约定：
+    //  1. 点滑条（主题样式入口）打开面板；面板开着时点任何样式都只换样式，绝不收起；
+    //  2. 面板内每次操作都把「最后活跃时间」往后推，连续来回比样式不会被当成已结束；
+    //  3. 安静满 STYLE_PANEL_IDLE_MS 才收；指针离开面板则按 STYLE_PANEL_LEAVE_MS 提前收；
+    //  4. 收的时候按小窗当前状态决定收到哪一步：未钉住且指针不在小窗上就整窗一起收，
+    //     钉住或指针还在小窗上就只收面板并退出设置模式，让窗口回到普通视图。
+    var STYLE_PANEL_IDLE_MS = 2800;
+    var STYLE_PANEL_LEAVE_MS = 1200;
+    // 纯判定：多久算「停止操作」、停下来收哪一层。抽出来既方便用例覆盖，
+    // 也避免这套规则散落在 pointerdown / pointerleave / 定时器三处各写一遍。
+    // 两种「停下来」等价：面板内安静满 idleMs，或指针离开面板满 leaveMs ——
+    // 后者让「挑完就把手挪走」立刻进入收尾，不用再干等一轮完整闲置。
+    function stylePanelSettleDecision(snapshot) {
+      var s = snapshot || {};
+      var idleMs = usageNumber(s.idleMs) || STYLE_PANEL_IDLE_MS;
+      var leaveMs = usageNumber(s.leaveMs) || STYLE_PANEL_LEAVE_MS;
+      // 指针停在面板上、焦点还在面板里：用户只是没动，不算「选完了」。
+      if (s.hovered || s.focused) return 'wait';
+      var sinceTouch = usageNumber(s.sinceTouch);
+      var sinceLeave = s.sinceLeave == null ? -1 : usageNumber(s.sinceLeave);
+      var settled = sinceTouch >= idleMs || (sinceLeave >= 0 && sinceLeave >= leaveMs);
+      // 还在宽限期内：切换样式会重绘面板，hover 会闪断，这段时间一律不动。
+      if (!settled) return 'wait';
+      // 指针回小窗、或小窗被钉住：小窗留着，只收面板。
+      if (s.popoverHovered || s.pinned) return 'hide-panel';
+      // 未钉住、指针也不在小窗上：面板和小窗一起收，和闲置收起同一套语义。
+      return 'hide-panel-and-window';
+    }
+    function clearStylePanelIdle() {
+      if (conversationUsage.stylePanelTimer) {
+        clearTimeout(conversationUsage.stylePanelTimer);
+        conversationUsage.stylePanelTimer = null;
+      }
+    }
+    // 所有「收起样式面板」的地方都走这一个出口，计时器不会残留到下一次打开。
+    function hideUsageSliderConfig() {
+      clearStylePanelIdle();
+      conversationUsage.stylePanelLeftAt = 0;
+      var panel = conversationUsage.sliderConfig;
+      if (panel && !panel.hidden) panel.hidden = true;
+    }
+    function settleUsageSliderConfig() {
+      var panel = conversationUsage.sliderConfig;
+      if (!panel || panel.hidden) return;
+      var popover = conversationUsage.popover;
+      var sinceTouch = Date.now() - (conversationUsage.stylePanelTouchedAt || 0);
+      var leftAt = conversationUsage.stylePanelLeftAt || 0;
+      var decision = stylePanelSettleDecision({
+        sinceTouch: sinceTouch,
+        sinceLeave: leftAt ? Date.now() - leftAt : null,
+        idleMs: STYLE_PANEL_IDLE_MS,
+        leaveMs: STYLE_PANEL_LEAVE_MS,
+        hovered: panel.matches(':hover'),
+        focused: panel.contains(document.activeElement),
+        popoverHovered: !!(popover && popover.matches(':hover')),
+        pinned: !!conversationUsage.pinned,
+      });
+      if (decision === 'wait') {
+        // hover / 焦点还在：隔一会儿再看，不做「按一下就消失」的动画。
+        var untilIdle = Math.max(400, STYLE_PANEL_IDLE_MS - sinceTouch);
+        var untilLeave = leftAt ? Math.max(200, STYLE_PANEL_LEAVE_MS - (Date.now() - leftAt)) : Infinity;
+        scheduleStylePanelIdle(Math.min(untilIdle, untilLeave));
+        return;
+      }
+      hideUsageSliderConfig();
+      if (decision === 'hide-panel-and-window') {
+        // 收窗但保留钉住选择：这是程序化收起，不是用户点关闭。
+        setUsageDetailOpen(false, { preservePinned: true });
+        return;
+      }
+      // 只收面板：顺手退出设置模式，小窗回到普通视图（钉住状态不变）。
+      if (conversationUsage.setConfigMode) conversationUsage.setConfigMode(false);
+    }
+    function scheduleStylePanelIdle(delay) {
+      clearStylePanelIdle();
+      var panel = conversationUsage.sliderConfig;
+      if (!panel || panel.hidden) return;
+      conversationUsage.stylePanelTimer = setTimeout(function () {
+        conversationUsage.stylePanelTimer = null;
+        settleUsageSliderConfig();
+      }, Math.max(120, usageNumber(delay) || STYLE_PANEL_IDLE_MS));
+    }
+    function touchStylePanel() {
+      conversationUsage.stylePanelTouchedAt = Date.now();
+      scheduleStylePanelIdle(STYLE_PANEL_IDLE_MS);
+    }
+    // 设置按钮是「主题样式」的正式入口，打开时得挑一条滑条当默认作用对象：
+    // 优先当前看得见的那条；两条都被隐藏时退回上下文（面板里的「隐藏」项
+    // 本身就是开关，选一次样式也会把它重新放回小窗）。
+    function usageSliderConfigDefaultKind() {
+      if (wbsUsagePlacement('contextSlider') !== 'off') return 'context';
+      if (wbsUsagePlacement('thinkingSlider') !== 'off') return 'thinking';
+      return 'context';
+    }
     function openUsageSliderConfig(kind) {
       var panel = conversationUsage.sliderConfig;
       if (!panel) return;
-      panel.setAttribute('data-kind', kind);
+      panel.setAttribute('data-kind', kind || usageSliderConfigDefaultKind());
       panel.hidden = false;
       panel.removeAttribute('data-sig');
       renderUsageSliderConfig();
       positionUsageSliderConfig();
+      // 打开即开始计时：用户一直不动也不会永远挂在页面上。
+      touchStylePanel();
     }
     // 设置浮层与两个 body 级菜单都属于小窗交互面，点它们不能触发「外部点击退出」。
     function usageSettingsContains(target) {
@@ -8067,13 +8169,18 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         configButton.title = on ? '退出设置' : '设置';
         configButton.setAttribute('aria-label', configButton.title);
         // 退出设置只改变编辑状态，不关闭小窗，也不改变钉住状态。
-        if (!on) sliderConfig.hidden = true;
+        // 样式面板一并收起（计时器也在这里清掉，避免下次打开立刻被旧计时收走）。
+        if (!on) hideUsageSliderConfig();
         if (on) closeUsageModelMenu();
         applyUsageLayout();
         // 退出设置时如果内容已被全部关掉，小窗就地收起，不留在空态上。
         if (!on) closeUsageIfEmpty();
         // 进入设置时，「进行中」这条要作为可置灰的开关露出来；退出时按真实状态收起。
         updateUsageLiveText();
+        // 点设置按钮就是要改样式：直接把「主题样式」面板摆出来，不用再猜
+        // 「得先点一下滑条」。位置放在布局重排之后，贴着小窗而不是盖住标题栏；
+        // 之后由闲置计时负责收尾，用户不动它也不会永远挂着。
+        if (on) openUsageSliderConfig(usageSliderConfigDefaultKind());
       };
       conversationUsage.setConfigMode = setMode;
       // 视口变化时重新贴边，面板不会跑到屏幕外。
@@ -8103,23 +8210,55 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (event.target.closest('.wbs-session-usage-think')) openUsageSliderConfig('thinking');
         else if (event.target.closest('.wbs-session-usage-ctx')) openUsageSliderConfig('context');
       });
-      // 点小窗里的其它位置或页面空白处，样式面板直接收起。
+      // 面板内的任何操作都算「还在挑」：重绘会把指针下的节点换掉，靠 hover 判死活
+      // 会把连续切换误判成「已停止操作」，所以一律改推活跃时间。pointermove 很密，
+      // 200ms 内只记一次，够用又不会让定时器反复重建。
+      var stylePanelMarkAt = 0;
+      var markStylePanelActive = function () {
+        var now = Date.now();
+        // 面板内还有操作，说明指针就在面板上：清掉「已离开」的时间点。
+        conversationUsage.stylePanelLeftAt = 0;
+        if (now - stylePanelMarkAt < 200 && conversationUsage.stylePanelTimer) return;
+        stylePanelMarkAt = now;
+        touchStylePanel();
+      };
+      ['pointerdown', 'pointermove', 'click', 'wheel', 'keydown'].forEach(function (type) {
+        listen(sliderConfig, type, markStylePanelActive, { passive: true });
+      });
+      // 指针离开面板就进入「收尾倒计时」：给一小段宽限，从面板挪到小窗不算结束。
+      listen(sliderConfig, 'pointerleave', function () {
+        conversationUsage.stylePanelLeftAt = Date.now();
+        scheduleStylePanelIdle(STYLE_PANEL_LEAVE_MS);
+      });
+      listen(sliderConfig, 'pointerenter', function () {
+        conversationUsage.stylePanelLeftAt = 0;
+        markStylePanelActive();
+      });
+      listen(sliderConfig, 'focusout', function () { scheduleStylePanelIdle(STYLE_PANEL_LEAVE_MS); });
+      // 点小窗里的其它位置或页面空白处，样式面板直接收起（不影响页面本身的点击）。
       listen(document, 'pointerdown', function (event) {
         if (sliderConfig.hidden) return;
         if (sliderConfig.contains(event.target)) return;
-        sliderConfig.hidden = true;
+        // 设置模式下点小窗里的滑条是「换一条看样式」，交给 click 分支去切 kind：
+        // 按下这一拍先收起再重开会闪一下，还白清一次倒计时。
+        if (conversationUsage.configuring && event.target && event.target.closest &&
+            event.target.closest('.wbs-session-usage-controls')) return;
+        hideUsageSliderConfig();
       }, true);
       listen(document, 'keydown', function (event) {
-        if (event.key === 'Escape' && !conversationUsage.configuring && !sliderConfig.hidden) sliderConfig.hidden = true;
+        if (event.key === 'Escape' && !conversationUsage.configuring && !sliderConfig.hidden) hideUsageSliderConfig();
       });
       listen(sliderConfig, 'click', function (event) {
         if (event.target.closest('[data-usage-slider-config-close]')) {
-          sliderConfig.hidden = true;
+          hideUsageSliderConfig();
           return;
         }
         var kind = sliderConfig.getAttribute('data-kind') === 'thinking' ? 'thinkingSlider' : 'contextSlider';
         var styleButton = event.target.closest('[data-usage-slider-style-opt]');
         if (styleButton) {
+          // 换样式只换样式：面板保持打开，把倒计时推后，用户能接着比下一套。
+          stylePanelMarkAt = Date.now();
+          touchStylePanel();
           setWbsUsagePref('sliderStyle', styleButton.getAttribute('data-usage-slider-style-opt'));
           setWbsUsagePlacement(kind, 'pop');
           applyUsageSliderStyle();
@@ -8387,7 +8526,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (conversationUsage.setConfigMode) conversationUsage.setConfigMode(false);
       // 小窗收起时，挂在 body 上的模型菜单与样式面板一并消失。
       closeUsageModelMenu();
-      if (conversationUsage.sliderConfig) conversationUsage.sliderConfig.hidden = true;
+      hideUsageSliderConfig();
       var restoreFocus = detail.contains(document.activeElement);
       // 显式关闭才取消钉住并落盘；宿主短暂重建导致程序化收起时保留用户选择。
       if (!options || !options.preservePinned) {
@@ -10594,7 +10733,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (conversationUsage.launcherUnit) conversationUsage.launcherUnit.hidden = true;
         if (conversationUsage.popover) conversationUsage.popover.hidden = true;
         closeUsageModelMenu();
-        if (conversationUsage.sliderConfig) conversationUsage.sliderConfig.hidden = true;
+        hideUsageSliderConfig();
         // 工具条只是短暂重建，钉住状态是用户选择，不能在这里改内存或落盘；
         // 等工具条回来后会按 pinned 自动恢复常显。
         stopUsageTicker();
@@ -10712,6 +10851,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (conversationUsage.dragCleanup) { try { conversationUsage.dragCleanup(false); } catch (_) {} conversationUsage.dragCleanup = null; }
       if (conversationUsage.resizeCleanup) { try { conversationUsage.resizeCleanup(false); } catch (_) {} conversationUsage.resizeCleanup = null; }
       if (conversationUsage.modelMenu) conversationUsage.modelMenu.remove();
+      clearStylePanelIdle();
       if (conversationUsage.sliderConfig) conversationUsage.sliderConfig.remove();
       // 消息卡挂在宿主消息流里，重复注入时保留给下一代实例接管：
       // 新实例首拍会按 data-wbs-card-sig 复用或替换，不会出现「重注入后卡片空一截」；

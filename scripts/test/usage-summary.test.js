@@ -538,7 +538,8 @@ test('调宽后仍可拖动且松手不回跳', () => {
   assert.match(resize, /if \(conversationUsage\.interactionKind === 'drag'\) \{\s*if \(conversationUsage\.dragCleanup\) return;/,
     '残留的 drag 状态同样不能永久挡住调宽');
   // 拖动开始时先收起样式面板：面板挂在 body 上、层级更高，抢到按下就没法拖了。
-  assert.match(drag, /conversationUsage\.sliderConfig\.hidden = true/, '按下标题栏时收起样式面板');
+  // 收起样式面板统一走 hideUsageSliderConfig（顺带清掉闲置计时器）。
+  assert.match(drag, /hideUsageSliderConfig\(\);/, '按下标题栏时收起样式面板');
   assert.match(injectSource, /var stylePanel = conversationUsage\.sliderConfig;[\s\S]{0,200}stylePanel\.matches\(':hover'\)/,
     '指针停在样式面板上时不自动收起小窗');
   // 拖动/调宽期间关掉背景模糊：换过主题后每帧重算毛玻璃，Windows 上会拖不动。
@@ -579,8 +580,8 @@ test('会话指标开关、消息卡浅色适配与样式面板收起', () => {
   assert.doesNotMatch(injectSource, /\.wbs-message-usage-grid\{/, '不再使用四列网格');
   assert.match(injectSource, /wbs-usage-slider-config-title">' \+ usageIcon\('sparkles'\) \+ '主题样式<\/span>/, '样式面板标题固定为主题样式并使用内联图标');
   assert.doesNotMatch(injectSource, /kind === 'context' \? '上下文窗口' : '思考强度'/, '面板标题不再随滑条变化');
-  assert.match(injectSource, /if \(sliderConfig\.hidden\) return;[\s\S]{0,120}sliderConfig\.contains\(event\.target\)[\s\S]{0,80}sliderConfig\.hidden = true;/, '点面板外或小窗里其它位置就收起');
-  assert.match(injectSource, /closeUsageModelMenu\(\);[\s\S]{0,80}conversationUsage\.sliderConfig\) conversationUsage\.sliderConfig\.hidden = true;/, '小窗收起时模型菜单与样式面板一起消失');
+  assert.match(injectSource, /if \(sliderConfig\.hidden\) return;[\s\S]{0,140}sliderConfig\.contains\(event\.target\)[\s\S]{0,420}hideUsageSliderConfig\(\);/, '点面板外或小窗里其它位置就收起');
+  assert.match(injectSource, /closeUsageModelMenu\(\);[\s\S]{0,120}hideUsageSliderConfig\(\);/, '小窗收起时模型菜单与样式面板一起消失');
   assert.match(injectSource, /if \(!conversationUsage\.pinned\) scheduleHideUsageDetail\(\);/, '拖到窗口外松手也会补一次收起检查');
 });
 
@@ -657,7 +658,9 @@ test('胶囊统一为 24px 轨道与 24px 手柄，不再有横向亮带', () =>
 
 test('设置模式不依赖完成按钮，齿轮、Esc 与外部点击均退出且不关窗', () => {
   assert.doesNotMatch(injectSource, /wbs-usage-config-done/, '完成按钮必须彻底移除');
-  const start = injectSource.indexOf('function usageSettingsContains(');
+  // 从「样式面板生命周期」切起：收起面板统一走 hideUsageSliderConfig，
+  // 计时器与判定函数必须和被测代码一起进沙箱，否则退出设置会抛 ReferenceError。
+  const start = injectSource.indexOf('var STYLE_PANEL_IDLE_MS');
   const end = injectSource.indexOf('function usageLiveHidden(');
   assert.ok(start > 0 && end > start);
   const docListeners = [];
@@ -667,6 +670,7 @@ test('设置模式不依赖完成按钮，齿轮、Esc 与外部点击均退出�
     classList: { toggle() {} },
     setAttribute(key, value) { this.attributes[key] = value; },
     getAttribute(key) { return this.attributes[key] || null; },
+    removeAttribute(key) { delete this.attributes[key]; },
     addEventListener() {},
     contains,
     querySelector() { return null; },
@@ -695,6 +699,8 @@ test('设置模式不依赖完成按钮，齿轮、Esc 与外部点击均退出�
       target.addEventListener(type, fn, capture);
     },
     closeUsageModelMenu() {},
+    // 打开样式面板时要挑一条滑条当默认作用对象。
+    wbsUsagePlacement() { return 'pop'; },
     applyUsageLayout() {},
     updateUsageLiveText() {},
     setWbsUsagePlacement() {},
@@ -704,6 +710,13 @@ test('设置模式不依赖完成按钮，齿轮、Esc 与外部点击均退出�
     readUsageModelState() { return { removed: {} }; },
     writeUsageModelState() {},
     renderUsageModelMenu() {},
+    // 样式面板生命周期依赖的纯工具与计时器：沙箱里不跑真定时器。
+    usageNumber(value) { const n = Number(value); return Number.isFinite(n) ? n : 0; },
+    setTimeout() { return 1; },
+    clearTimeout() {},
+    renderUsageSliderConfig() {},
+    positionUsageSliderConfig() {},
+    setUsageDetailOpen() {},
     // 退出设置时的空态收窗走另一条路径（依赖浮层的显示内容状态），
     // 这里只验证「退出设置会问一声要不要收」，具体的收与不收由它自己判断。
     closeUsageIfEmpty() { emptyChecks++; },
@@ -717,8 +730,12 @@ test('设置模式不依赖完成按钮，齿轮、Esc 与外部点击均退出�
   configButton.listeners.click(click());
   assert.equal(state.configuring, true, '齿轮进入设置');
   assert.equal(configBar.hidden, false);
+  // 设置按钮本身就是「主题样式」入口：点一下就该看到面板，不用再点滑条。
+  assert.equal(sliderConfig.hidden, false, '点设置直接显示主题样式');
+  assert.equal(sliderConfig.attributes['data-kind'], 'context', '默认对当前可见的上下文滑条生效');
   configButton.listeners.click(click());
   assert.equal(state.configuring, false, '再次点齿轮退出设置');
+  assert.equal(sliderConfig.hidden, true, '退出设置把样式面板一并收起');
   assert.equal(configButton.attributes['aria-label'], '设置');
   configButton.listeners.click(click());
   const escape = { key: 'Escape', preventDefault() { this.prevented = true; }, stopPropagation() { this.stopped = true; } };
@@ -746,6 +763,8 @@ test('设置模式不依赖完成按钮，齿轮、Esc 与外部点击均退出�
   sliderConfig.listeners.click({ target: styleButton });
   assert.equal(savedStyle, 'claude', '样式选择正常落盘');
   assert.equal(state.configuring, true, '选完样式仍停留在设置模式');
+  // 切换样式只换样式：面板必须继续挂着，用户还能接着比下一套。
+  assert.equal(sliderConfig.hidden, false, '切换样式不收起面板');
 });
 
 test('机器人入口只依赖输入工具条，空会话与固定状态都保持可见', () => {

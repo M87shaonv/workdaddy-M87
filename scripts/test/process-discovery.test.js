@@ -46,3 +46,21 @@ test('注入安装根按实际运行的客户端目录解析，显式配置的 t
   assert.match(daemon, /JSON\.stringify\(injectionTargetConfig\(trustProfile\)\)/);
   assert.match(daemon, /injectionInstallationRoot\(trustProfile\)/, '安装根必须参与注入脚本缓存键');
 });
+
+// profiles.js 的 binaryNames 是「实体进程名」的唯一来源：Electron 真正的进程是同目录的
+// WorkBuddy-app.exe，WorkBuddy.exe 只是不响应 CDP 的启动桩。安全边界里的
+// ALLOWED_WORKBUDDY_PROCESS_NAMES 决定哪些可执行文件允许进入退出/重启/切号等破坏性路径；
+// 两者一旦不同步，filterVerifiedWindowsProcesses 会把合法实体进程判成非家族二进制，
+// safeClientRunning() 又把它吞成 null，「一键恢复」只能回 409「无法确认客户端进程状态」。
+test('安全边界的进程家族名单覆盖 profiles.js 的全部实体进程名', () => {
+  const boundary = require('../windows-process-boundary.js');
+  const { PROFILES } = require('../profiles.js');
+  const allowed = boundary.ALLOWED_WORKBUDDY_PROCESS_NAMES;
+  assert.ok(allowed instanceof Set, 'ALLOWED_WORKBUDDY_PROCESS_NAMES 必须导出为 Set');
+  for (const profile of Object.values(PROFILES)) {
+    for (const name of profile.binaryNames || []) {
+      assert.ok(allowed.has(String(name).toLowerCase()),
+        `profile ${profile.id} 的实体进程 ${name} 必须在 ALLOWED_WORKBUDDY_PROCESS_NAMES 内`);
+    }
+  }
+});
