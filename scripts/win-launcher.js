@@ -41,6 +41,8 @@ const {
   parseCimProcessResultDetailed,
   resolveWindowsExecutable,
   sameWindowsPath,
+  sameWindowsInstall,
+  sameWindowsInstallPath,
   selectRunningProfileBinary,
   selectPreferredDiscoveredBinary,
 } = require('./windows-process-boundary.js');
@@ -567,7 +569,9 @@ function workBuddyProcessEnumeration(binary = null) {
   );
   if (!binary) return enumeration;
   const verified = filterVerifiedWindowsProcesses(
-    binary, enumeration.processes, fs.realpathSync.native, PROFILE.customTarget ? PROFILE_BINARY_NAMES : null
+    // 官方安装版的实体进程是 versions/<版本>/WorkBuddy-app.exe，进程名白名单
+    // 必须始终传入，不能只留给 customTarget。
+    binary, enumeration.processes, fs.realpathSync.native, PROFILE_BINARY_NAMES
   );
   // 枚举本身不完整时不要先抛“安装目录不匹配”：交给 assertProcessEnumerationComplete
   // 给出统一的“无法确认客户端进程状态”提示。完整枚举下才检查目录归属。
@@ -772,7 +776,8 @@ function findWorkBuddy() {
     throw new Error('WBSWITCH_WORKBUDDY_BIN 不是可验证的当前 profile 主程序');
   }
   if (envBin) {
-    if (runningBin && !sameWindowsPath(runningBin, envBin)) {
+    // 官方安装版的启动桩与 versions/<版本>/ 实体进程属于同一次安装。
+    if (runningBin && !sameWindowsInstall(runningBin, envBin)) {
       throw new Error('检测到当前 profile 正从另一安装目录运行，请先手动退出后重试');
     }
     return (wbBinaryCache = envBin);
@@ -1669,7 +1674,7 @@ function findWorkBuddyNative() {
       if (!PROFILE_BINARY_NAMES.has(path.win32.basename(item.path).toLowerCase())) continue;
       if (PROFILE.kind === 'codebuddy' && !isCodeBuddyBinary(item.path,PROFILE.id)) continue;
       if (PROFILE.configuredTarget &&
-          !sameWindowsPath(path.win32.dirname(item.path), path.win32.dirname(PROFILE.appPath))) continue;
+          !sameWindowsInstallPath(path.win32.dirname(item.path), path.win32.dirname(PROFILE.appPath))) continue;
       summary.validCandidateCount += 1;
       summary.selectedSource = item.source;
       summary.completed = true;

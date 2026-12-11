@@ -352,6 +352,26 @@ function sameWindowsPath(a, b) {
     path.win32.normalize(String(b)).replace(/[\\/]+$/, '').toLowerCase();
 }
 
+// 官方安装版的进程布局：启动桩 WorkBuddy.exe 在安装根，真正持有窗口与 CDP 的
+// WorkBuddy-app.exe 在 <安装根>\versions\<版本>\ 下。两者属于「同一次安装」，
+// 但不能用 sameWindowsPath 判等——那是严格等值比较，另有数据目录/脚本路径等用途。
+// 这里只放宽“同一安装”的判断：两个目录相等，或一方是另一方的子目录。
+// 必须按目录分隔符判断前缀，WorkBuddy 与 WorkBuddyX 这类同名前缀不算同一次安装。
+function sameWindowsInstallPath(dirA, dirB) {
+  const left = path.win32.normalize(String(dirA)).replace(/[\\/]+$/, '').toLowerCase();
+  const right = path.win32.normalize(String(dirB)).replace(/[\\/]+$/, '').toLowerCase();
+  if (!left || !right) return false;
+  if (left === right) return true;
+  return left.startsWith(right + '\\') || right.startsWith(left + '\\');
+}
+
+function sameWindowsInstall(binaryA, binaryB) {
+  return sameWindowsInstallPath(
+    path.win32.dirname(path.win32.normalize(String(binaryA))),
+    path.win32.dirname(path.win32.normalize(String(binaryB)))
+  );
+}
+
 function resolveWindowsCommandToken(value, realpath = fs.realpathSync.native) {
   if (typeof value !== 'string' || !value || value !== value.trim() || /[\r\n\0]/.test(value)) {
     throw new Error('Windows command token path contains leading, trailing, or control whitespace');
@@ -421,7 +441,9 @@ function filterVerifiedWindowsProcesses(expectedBinary, processes, realpath = fs
     if (path.win32.basename(executable).toLowerCase() !== name) {
       throw new Error(`Executable name does not match CIM Name for PID ${process.ProcessId}`);
     }
-    if (!sameWindowsPath(path.win32.dirname(executable), expectedDir)) continue;
+    // 官方安装版的实体进程在 <安装根>\versions\<版本>\ 下，expectedDir 可能只是
+    // 安装根：必须按“同一次安装（父子目录）”判断，严格等值会把合法进程全部排除。
+    if (!sameWindowsInstallPath(path.win32.dirname(executable), expectedDir)) continue;
     verified.push({ ...process, ExecutablePath: executable });
   }
   return verified;
@@ -449,7 +471,18 @@ function selectRunningProfileBinary(profileNames, processes, realpath = fs.realp
     }
     binaries.set(executable.toLowerCase(), executable);
   }
-  if (binaries.size > 1) throw new Error('检测到当前 profile 在多个安装目录运行，无法安全选择目标');
+  if (binaries.size > 1) {
+    // 官方安装版会同时跑安装根的启动桩与 versions/<版本>/ 下的实体进程：这是
+    // 同一次安装，不能判成「多个安装目录」。只有目录层级无关（两台安装）才拒绝。
+    const candidates = Array.from(binaries.values());
+    const sameInstall = candidates.every((candidate) => sameWindowsInstall(candidate, candidates[0]));
+    if (!sameInstall) throw new Error('检测到当前 profile 在多个安装目录运行，无法安全选择目标');
+    // 同一次安装内选安装层最浅的那个（启动桩），与 workbuddy-target.json /
+    // 快捷方式指向的入口保持一致。
+    const depth = (value) => path.win32.dirname(value).split(/[\\/]+/).filter(Boolean).length;
+    candidates.sort((a, b) => depth(a) - depth(b));
+    return candidates[0];
+  }
   return binaries.size ? Array.from(binaries.values())[0] : null;
 }
 
@@ -634,6 +667,8 @@ module.exports = {
   processEnumerationFromList,
   resolveWindowsExecutable,
   sameWindowsPath,
+  sameWindowsInstall,
+  sameWindowsInstallPath,
   selectRunningProfileBinary,
   selectPreferredDiscoveredBinary,
   selectUniqueDiscoveredBinary,

@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 
@@ -63,4 +64,89 @@ test('安全边界的进程家族名单覆盖 profiles.js 的全部实体进程�
         `profile ${profile.id} 的实体进程 ${name} 必须在 ALLOWED_WORKBUDDY_PROCESS_NAMES 内`);
     }
   }
+});
+
+// 官方安装版（非便携版）把 WorkBuddy.exe 启动桩放在安装根，真正持有窗口与 CDP 的
+// WorkBuddy-app.exe 放在 <安装根>\versions\<版本>\ 下。它们属于同一次安装，
+// 用目录等值比较会把“客户端正在运行”判成另一安装目录，恢复备份等破坏性路径
+// 只能回 409「无法确认 WorkBuddy 是否在运行」。
+test('启动桩与 versions 子目录实体进程判定为同一次安装', () => {
+  const boundary = require('../windows-process-boundary.js');
+  const stub = 'D:\\HRSoftstore\\Install\\WorkBuddy\\WorkBuddy.exe';
+  const app = 'D:\\HRSoftstore\\Install\\WorkBuddy\\versions\\5.12.3\\WorkBuddy-app.exe';
+  assert.equal(boundary.sameWindowsInstall(stub, app), true, '父子目录必须视为同一次安装');
+  assert.equal(boundary.sameWindowsInstallPath(
+    'D:\\HRSoftstore\\Install\\WorkBuddy',
+    'D:\\HRSoftstore\\Install\\WorkBuddy\\versions\\5.12.3'
+  ), true);
+  assert.equal(boundary.sameWindowsInstall(stub, 'D:\\Other\\WorkBuddy\\WorkBuddy.exe'), false, '不同安装根必须拒绝');
+  assert.equal(boundary.sameWindowsInstall(stub, 'D:\\HRSoftstore\\Install\\WorkBuddyX\\WorkBuddy.exe'), false,
+    '同名前缀（WorkBuddy 与 WorkBuddyX）不是同一次安装');
+  assert.equal(boundary.sameWindowsInstall(stub.toUpperCase(), stub), true, '大小写不敏感');
+  assert.equal(boundary.sameWindowsInstallPath('D:\\a\\b\\', 'D:\\A\\B'), true, '尾部分隔符不影响比较');
+});
+
+// 用真实临时目录构造「启动桩 + versions/<v>/ 主程序」，验证进程归属过滤：
+// 同安装通过、异目录与同名前缀目录拒绝、同安装多实体不误判为多个安装。
+test('进程归属过滤接受同一次安装的版本化实体进程', { skip: process.platform !== 'win32' }, () => {
+  const boundary = require('../windows-process-boundary.js');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'workdaddy-install-'));
+  try {
+    const installRoot = path.join(tmp, 'WorkBuddy');
+    const versionDir = path.join(installRoot, 'versions', '5.12.3');
+    const otherRoot = path.join(tmp, 'Other', 'WorkBuddy');
+    const prefixRoot = path.join(tmp, 'WorkBuddyX');
+    for (const dir of [versionDir, otherRoot, prefixRoot]) fs.mkdirSync(dir, { recursive: true });
+    const stub = path.join(installRoot, 'WorkBuddy.exe');
+    const app = path.join(versionDir, 'WorkBuddy-app.exe');
+    const foreignApp = path.join(otherRoot, 'WorkBuddy-app.exe');
+    const prefixApp = path.join(prefixRoot, 'WorkBuddy-app.exe');
+    for (const file of [stub, app, foreignApp, prefixApp]) fs.writeFileSync(file, '');
+    const processes = [
+      { ProcessId: 11, Name: 'WorkBuddy.exe', ExecutablePath: stub },
+      { ProcessId: 12, Name: 'WorkBuddy-app.exe', ExecutablePath: app },
+      { ProcessId: 13, Name: 'WorkBuddy-app.exe', ExecutablePath: app },
+      { ProcessId: 14, Name: 'WorkBuddy-app.exe', ExecutablePath: foreignApp },
+      { ProcessId: 15, Name: 'WorkBuddy-app.exe', ExecutablePath: prefixApp },
+    ];
+    // 与 daemon / 启动器一致：PROFILE_BINARY_NAMES 是全部小写的进程名集合。
+    const names = new Set(['workbuddy.exe', 'workbuddy-app.exe']);
+    const verified = boundary.filterVerifiedWindowsProcesses(stub, processes, fs.realpathSync.native, names);
+    assert.deepEqual(verified.map((item) => item.ProcessId), [11, 12, 13],
+      '只接受同一次安装的启动桩与版本目录实体进程');
+    const running = boundary.selectRunningProfileBinary(names, processes.slice(0, 3), fs.realpathSync.native);
+    assert.equal(path.win32.basename(running), 'WorkBuddy.exe', '同安装多实体时选安装根的启动桩');
+    assert.throws(
+      () => boundary.selectRunningProfileBinary(names, [processes[0], processes[3]], fs.realpathSync.native),
+      /多个安装目录/,
+      '真正的第二个安装目录仍必须失败关闭'
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// 修复点必须在 daemon / 启动器的真实代码里，而不是只存在于边界模块：
+// 任何一处漏掉都会让那条路径继续回「无法确认 / 另一安装目录」。
+test('同安装判定与进程名白名单接入 daemon 与启动器的校验路径', () => {
+  const daemon = readSource('daemon.js');
+  assert.ok(daemon.includes('sameConfiguredInstall = runningBin && sameWindowsInstall(runningBin, configuredBin)'),
+    'daemon 配置路径必须按同一次安装比较');
+  assert.ok(daemon.includes('runningBin && !sameWindowsInstall(runningBin, envBin)'),
+    'daemon 环境变量路径必须按同一次安装比较');
+  assert.ok(!daemon.includes('PROFILE.customTarget ? PROFILE_BINARY_NAMES : null'),
+    '官方 profile 也必须传进程名白名单');
+  assert.ok(daemon.includes('binary, enumeration.processes, fs.realpathSync.native, PROFILE_BINARY_NAMES'),
+    'daemon 验证进程时必须传入完整进程名白名单');
+  assert.ok(daemon.includes('[running] 无法确认客户端运行状态'),
+    'safeClientRunning 必须留下探测失败原因');
+  const launcher = readSource('win-launcher.js');
+  assert.ok(launcher.includes('runningBin && !sameWindowsInstall(runningBin, envBin)'),
+    '启动器环境变量路径必须按同一次安装比较');
+  assert.ok(!launcher.includes('PROFILE.customTarget ? PROFILE_BINARY_NAMES : null'),
+    '启动器同样必须始终传进程名白名单');
+  assert.ok(launcher.includes('binary, enumeration.processes, fs.realpathSync.native, PROFILE_BINARY_NAMES'),
+    '启动器验证进程时必须传入完整进程名白名单');
+  assert.ok(launcher.includes('!sameWindowsInstallPath(path.win32.dirname(item.path), path.win32.dirname(PROFILE.appPath))'),
+    '启动器安装目录过滤必须接受 versions 子目录');
 });
