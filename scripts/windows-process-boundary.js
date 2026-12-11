@@ -372,6 +372,58 @@ function sameWindowsInstall(binaryA, binaryB) {
   );
 }
 
+// 官方安装包（clientType=official）在 workbuddy-target.json 里记录的只是「客户端装在
+// 哪里」，不承担数据目录边界：客户端自更新、换盘重装、或从旧版本留下来的记录都会让
+// 这条路径与实际运行的安装不再相关。这时只能按实际运行的那一次安装继续——否则切换
+// 账号、重新登录、检查更新会永久停在「正从另一安装目录运行」，用户没有任何出路。
+// 企业版/自定义目标不能这样放宽：它的 dataRoot/authFile 指向另一套登录数据，认错目录
+// 会把别人的登录文件写坏，必须失败关闭。
+function selectProfileBinary(options = {}) {
+  const runningBinary = String(options.runningBinary || '');
+  const configuredBinary = String(options.configuredBinary || '');
+  const official = options.configuredClientType === 'official';
+  const recorded = options.configuredRecorded === true;
+  // 记录存在但路径已不可验证：客户端换盘重装后旧路径被删是常态，位置记录不能
+  // 因此堵死账号操作；仍按数据边界处理的自定义目标必须继续失败关闭。
+  if (recorded && !configuredBinary) {
+    if (official && runningBinary) return { binary: runningBinary, source: 'running-install', stale: true };
+    throw new Error('workbuddy-target.json 指定的路径不是可验证的当前 profile 主程序；登录信息未修改');
+  }
+  if (!configuredBinary) {
+    return { binary: runningBinary, source: runningBinary ? 'running-install' : '', stale: false };
+  }
+  if (!runningBinary) return { binary: configuredBinary, source: 'configured-install', stale: false };
+  if (sameWindowsInstall(runningBinary, configuredBinary)) {
+    // 同一次安装：继续用记录值，它通常指向安装根的启动桩，重启与更新都靠它。
+    return { binary: configuredBinary, source: 'configured-install', stale: false };
+  }
+  if (official) return { binary: runningBinary, source: 'running-install', stale: true };
+  throw new Error('检测到当前 profile 正从另一安装目录运行，登录信息未修改');
+}
+
+// 官方安装版把启动桩放在安装根、实体进程放在 <安装根>\versions\<版本>\ 下。
+// 重新拉起客户端必须用安装根的启动桩：它负责版本选择与后续更新，直接拿版本目录里的
+// 实体进程当入口会让更新链路失配。找不到启动桩时退回运行中的那一份。
+function officialInstallEntry(binary, processNames = [], exists = fs.existsSync) {
+  const target = String(binary || '').trim();
+  if (!target) return '';
+  const pathApi = path.win32;
+  const dir = pathApi.dirname(pathApi.normalize(target));
+  const parent = pathApi.dirname(dir);
+  const roots = pathApi.basename(parent).toLowerCase() === 'versions' ? [pathApi.dirname(parent), dir] : [dir];
+  const names = Array.from(new Set(Array.from(processNames instanceof Set ? processNames : (processNames || []))
+    .map((name) => String(name || '').trim()).filter(Boolean)));
+  for (const root of roots) {
+    // 启动桩优先：实体进程的 -app 变体只在没有启动桩的便携布局里才当入口。
+    const ordered = names.slice().sort((a, b) => Number(/-app\.exe$/i.test(a)) - Number(/-app\.exe$/i.test(b)));
+    for (const name of ordered) {
+      const candidate = pathApi.join(root, name);
+      try { if (exists(candidate)) return candidate; } catch (_) {}
+    }
+  }
+  return target;
+}
+
 function resolveWindowsCommandToken(value, realpath = fs.realpathSync.native) {
   if (typeof value !== 'string' || !value || value !== value.trim() || /[\r\n\0]/.test(value)) {
     throw new Error('Windows command token path contains leading, trailing, or control whitespace');
@@ -652,6 +704,7 @@ module.exports = {
   detectWindowsPrivilege,
   detectNativeWindowsPrivilege,
   nativeLauncherFileName,
+  officialInstallEntry,
   resolveNativeLauncher,
   assertStandardWindowsPrivilege,
   currentAppName,
@@ -669,6 +722,7 @@ module.exports = {
   sameWindowsPath,
   sameWindowsInstall,
   sameWindowsInstallPath,
+  selectProfileBinary,
   selectRunningProfileBinary,
   selectPreferredDiscoveredBinary,
   selectUniqueDiscoveredBinary,

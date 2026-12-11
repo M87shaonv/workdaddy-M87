@@ -130,8 +130,12 @@ test('进程归属过滤接受同一次安装的版本化实体进程', { skip: 
 // 任何一处漏掉都会让那条路径继续回「无法确认 / 另一安装目录」。
 test('同安装判定与进程名白名单接入 daemon 与启动器的校验路径', () => {
   const daemon = readSource('daemon.js');
-  assert.ok(daemon.includes('sameConfiguredInstall = runningBin && sameWindowsInstall(runningBin, configuredBin)'),
-    'daemon 配置路径必须按同一次安装比较');
+  // 记录路径与运行安装的比较已收敛到 selectProfileBinary：官方安装包按运行安装继续，
+  // 企业版自定义目标仍失败关闭，两条语义都必须来自同一个边界函数。
+  assert.ok(daemon.includes('selectProfileBinary({'),
+    'daemon 的记录路径必须按同一次安装比较');
+  assert.ok(daemon.includes("configuredTarget.clientType === 'official' || !recordsOwnData"),
+    '没有自有数据根的旧 target 只能当位置记录，不能按数据边界失败关闭');
   assert.ok(daemon.includes('runningBin && !sameWindowsInstall(runningBin, envBin)'),
     'daemon 环境变量路径必须按同一次安装比较');
   assert.ok(!daemon.includes('PROFILE.customTarget ? PROFILE_BINARY_NAMES : null'),

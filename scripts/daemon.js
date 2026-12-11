@@ -111,6 +111,8 @@ const {
   parseCimProcessResultDetailed,
   resolveWindowsExecutable,
   sameWindowsInstall,
+  officialInstallEntry,
+  selectProfileBinary,
   selectRunningProfileBinary,
   selectPreferredDiscoveredBinary,
 } = require('./windows-process-boundary.js');
@@ -252,7 +254,7 @@ const { PROFILES, getProfile, profileDataDir, listInstalledModelSources, sharedD
 // 账号池互通：只读扫描其他产品的账号备份，导入时按字节复制，不解析 token。
 const accountBridge = require('./account-bridge.js');
 const plat = require('./platform.js');
-const { readWorkBuddyTarget } = require('./workbuddy-target.js');
+const { readWorkBuddyTarget, writeWorkBuddyTarget, buildOfficialTargetFromBinary } = require('./workbuddy-target.js');
 const { BINDING, createRendererApiBridge, rendererBridgeSource } = require('./renderer-api-bridge.js');
 const { createCodeBuddyNative } = require('./codebuddy-native.js');
 const { recoverNativeSession } = require('./codebuddy-native-recovery.js');
@@ -5617,6 +5619,31 @@ function queryWindowsWorkBuddyProcesses() {
   return enumerationProcessList(enumerateWindowsWorkBuddyProcesses());
 }
 
+// 官方安装包的 workbuddy-target.json 只是位置记录。客户端自更新、换盘重装或从旧版本
+// 留下的记录会让它与实际运行的安装不再一致；此时把记录改写成实际入口，避免切换账号、
+// 重新登录、检查更新永久停在「正从另一安装目录运行」。写失败不影响本次会话：本次仍按
+// 实际安装执行，下次启动会重新解析。
+function healWorkBuddyTarget(binary, configuredTarget) {
+  const entry = String(binary || '').trim();
+  if (!entry) return false;
+  try {
+    const healed = buildOfficialTargetFromBinary({
+      binary: entry,
+      profileId: PROFILE.id,
+      version: (configuredTarget && configuredTarget.version) || '',
+      platform: 'win32',
+    });
+    if (configuredTarget && configuredTarget.cdp) healed.cdp = configuredTarget.cdp;
+    writeWorkBuddyTarget({ dataDir: DATA_DIR, profileId: PROFILE.id, target: healed, platform: 'win32' });
+    log('[target] 已把客户端路径更新为实际安装: ' + entry);
+    return true;
+  } catch (error) {
+    // 便携版没有安装根启动桩时会走到这里：本次继续用运行中的实体进程，不改记录。
+    log('[target] 更新客户端路径失败，本次按实际安装继续: ' + (error && error.message || error));
+    return false;
+  }
+}
+
 function resolveWorkBuddyBinary() {
   if (!IS_WIN) return WORKBUDDY_BINARY;
   if (wbBinaryCache) return wbBinaryCache;
@@ -5648,9 +5675,6 @@ function resolveWorkBuddyBinary() {
   const runningBin = selectRunningProfileBinary(PROFILE_BINARY_NAMES, processEnumeration.processes);
   const configuredTarget = readWorkBuddyTarget({ dataDir: DATA_DIR, profileId: PROFILE.id });
   const configuredBin = tryFile(configuredTarget.binary);
-  if (configuredTarget.configured && !configuredBin) {
-    throw new Error('workbuddy-target.json 指定的路径不是可验证的当前 profile 主程序；登录信息未修改');
-  }
   // 1) 显式指定；若当前 profile 已运行，必须与运行路径完全一致。
   const envBin = tryFile(process.env.WBSWITCH_WORKBUDDY_BIN);
   if (process.env.WBSWITCH_WORKBUDDY_BIN && !envBin) {
@@ -5664,12 +5688,30 @@ function resolveWorkBuddyBinary() {
     }
     return (wbBinaryCache = envBin);
   }
-  if (configuredBin) {
-    const sameConfiguredInstall = runningBin && sameWindowsInstall(runningBin, configuredBin);
-    if (runningBin && !sameConfiguredInstall) {
-      throw new Error('检测到当前 profile 正从另一安装目录运行，登录信息未修改');
+  if (configuredTarget.configured) {
+    // 老版本写的 target 可能没有 clientType。只要它没有自己的数据根、登录文件、
+    // 会话库与接口地址，它就只是「客户端装在哪里」的位置记录，不存在第二套登录数据，
+    // 按官方安装包处理；带这些字段才是企业版/自定义目标，不能认错目录。
+    const recordsOwnData = !!(configuredTarget.dataRoot || configuredTarget.authFile ||
+      configuredTarget.sessionDb || configuredTarget.modelsFile || configuredTarget.apiHost);
+    const selection = selectProfileBinary({
+      runningBinary: runningBin,
+      configuredBinary: configuredBin,
+      configuredRecorded: true,
+      configuredClientType: configuredTarget.clientType === 'official' || !recordsOwnData ? 'official' : 'enterprise',
+    });
+    if (selection.stale) {
+      // 官方安装包的记录路径过期（客户端自更新换目录、换盘重装、旧版本遗留记录）：
+      // 继续按实际运行的安装执行，并把记录改回可用状态。否则切换账号与重新登录会
+      // 永久停在「正从另一安装目录运行」，导入的账号连重新登录都做不到。
+      const entry = officialInstallEntry(selection.binary, PROFILE.binaryNames) || selection.binary;
+      log('[target] 记录的客户端路径与运行中的安装不一致，已改用实际安装: recorded=' +
+        ((configuredTarget && configuredTarget.binary) || 'missing') + ' entry=' + entry);
+      healWorkBuddyTarget(entry, configuredTarget);
+      if (entry) PROFILE.appPath = entry;
+      return (wbBinaryCache = entry);
     }
-    return (wbBinaryCache = configuredBin);
+    return (wbBinaryCache = selection.binary);
   }
   // 2) 运行中当前 profile 的主程序优先（便携安装）。
   if (runningBin) return (wbBinaryCache = runningBin);
