@@ -7969,7 +7969,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         html += usageSliderItemHtml(USAGE_SLIDER_THEMES[i], current === USAGE_SLIDER_THEMES[i].key && !hidden);
       }
       html += '<button type="button" class="wbs-usage-slider-config-item is-hidden' + (hidden ? ' is-active' : '') +
-        '" data-usage-slider-hide="1"><span class="wbs-usage-slider-item-head"><span class="wbs-usage-slider-item-name">隐藏</span>' +
+        '" data-usage-slider-hide="1" aria-pressed="' + (hidden ? 'true' : 'false') +
+        '" title="' + (hidden ? '再点一次把滑条放回小窗' : '从「' + (kind === 'thinking' ? '思考强度' : '上下文窗口') + '」隐藏这条滑条') + '">' +
+        '<span class="wbs-usage-slider-item-head"><span class="wbs-usage-slider-item-name">' + (hidden ? '已隐藏' : '隐藏') + '</span>' +
         '<i class="wbs-usage-slider-item-check">' + usageIcon('eye-off') + '</i></span>' +
         '<span class="wbs-usage-slider-item-capsule is-off"><i class="wbs-usage-slider-item-fill"></i><i class="wbs-usage-slider-item-knob"></i></span></button></div>';
       panel.innerHTML = html;
@@ -8099,6 +8101,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     function hideUsageSliderConfig() {
       clearStylePanelIdle();
       conversationUsage.stylePanelLeftAt = 0;
+      conversationUsage.stylePanelHovered = false;
       var panel = conversationUsage.sliderConfig;
       if (panel && !panel.hidden) panel.hidden = true;
     }
@@ -8113,7 +8116,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         sinceLeave: leftAt ? Date.now() - leftAt : null,
         idleMs: STYLE_PANEL_IDLE_MS,
         leaveMs: STYLE_PANEL_LEAVE_MS,
-        hovered: panel.matches(':hover'),
+        // 用自己维护的「指针在面板上」标记，不用 :hover：换样式会整块重写
+        // 面板 innerHTML，指针下的节点被换掉后 :hover 会一直是 false，
+        // 于是「挑样式挑到一半松手不动」也会被判成已离开。
+        hovered: !!conversationUsage.stylePanelHovered,
         focused: panel.contains(document.activeElement),
         popoverHovered: !!(popover && popover.matches(':hover')),
         pinned: !!conversationUsage.pinned,
@@ -8147,23 +8153,31 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       conversationUsage.stylePanelTouchedAt = Date.now();
       scheduleStylePanelIdle(STYLE_PANEL_IDLE_MS);
     }
-    // 设置按钮是「主题样式」的正式入口，打开时得挑一条滑条当默认作用对象：
-    // 优先当前看得见的那条；两条都被隐藏时退回上下文（面板里的「隐藏」项
-    // 本身就是开关，选一次样式也会把它重新放回小窗）。
+    // 设置按钮是「主题样式」的正式入口，打开时得挑一条滑条当默认作用对象。
+    // 规则：记住上一次在改哪条（取消隐藏时最容易踩的坑就是面板悄悄换了对象），
+    // 没有记忆时优先挑被隐藏的那条——设置面板最常见的诉求就是把它放回来。
     function usageSliderConfigDefaultKind() {
-      if (wbsUsagePlacement('contextSlider') !== 'off') return 'context';
-      if (wbsUsagePlacement('thinkingSlider') !== 'off') return 'thinking';
+      var remembered = conversationUsage.sliderConfigKind;
+      if (remembered === 'context' || remembered === 'thinking') return remembered;
+      var ctxOff = wbsUsagePlacement('contextSlider') === 'off';
+      var thinkOff = wbsUsagePlacement('thinkingSlider') === 'off';
+      if (ctxOff !== thinkOff) return ctxOff ? 'context' : 'thinking';
       return 'context';
     }
     function openUsageSliderConfig(kind) {
       var panel = conversationUsage.sliderConfig;
       if (!panel) return;
-      panel.setAttribute('data-kind', kind || usageSliderConfigDefaultKind());
+      var nextKind = kind || usageSliderConfigDefaultKind();
+      conversationUsage.sliderConfigKind = nextKind;
+      panel.setAttribute('data-kind', nextKind);
       panel.hidden = false;
       panel.removeAttribute('data-sig');
       renderUsageSliderConfig();
       positionUsageSliderConfig();
-      // 打开即开始计时：用户一直不动也不会永远挂在页面上。
+      // 打开即开始计时：用户一直不动也不会永远挂在页面上。上一次留下的
+      // 「已离开」时刻必须清掉，否则新面板会被旧倒计时判成早已结束。
+      conversationUsage.stylePanelLeftAt = 0;
+      conversationUsage.stylePanelHovered = false;
       touchStylePanel();
     }
     // 设置浮层与两个 body 级菜单都属于小窗交互面，点它们不能触发「外部点击退出」。
@@ -8248,6 +8262,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var now = Date.now();
         // 面板内还有操作，说明指针就在面板上：清掉「已离开」的时间点。
         conversationUsage.stylePanelLeftAt = 0;
+        conversationUsage.stylePanelHovered = true;
         if (now - stylePanelMarkAt < 200 && conversationUsage.stylePanelTimer) return;
         stylePanelMarkAt = now;
         touchStylePanel();
@@ -8257,6 +8272,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       });
       // 指针离开面板就进入「收尾倒计时」：给一小段宽限，从面板挪到小窗不算结束。
       listen(sliderConfig, 'pointerleave', function () {
+        conversationUsage.stylePanelHovered = false;
         conversationUsage.stylePanelLeftAt = Date.now();
         scheduleStylePanelIdle(STYLE_PANEL_LEAVE_MS);
       });
@@ -8290,15 +8306,26 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           stylePanelMarkAt = Date.now();
           touchStylePanel();
           setWbsUsagePref('sliderStyle', styleButton.getAttribute('data-usage-slider-style-opt'));
+          // 选样式同时也是「取消隐藏」：这条滑条必须回到小窗，并且立刻套上
+          // 刚选的那套样式，不能留在隐藏态或旧样式上。
           setWbsUsagePlacement(kind, 'pop');
           applyUsageSliderStyle();
-          syncUsageSliderConfig();
           applyUsageLayout();
+          syncUsageSliderConfig();
           return;
         }
         if (event.target.closest('[data-usage-slider-hide]')) {
-          setWbsUsagePlacement(kind, 'off');
+          // 隐藏项是开关：已经隐藏时再点一次就是取消隐藏，把这条滑条放回
+          // 小窗并补上当前样式。以前只写 off，用户没有任何手段改回来。
+          var hidden = wbsUsagePlacement(kind) === 'off';
+          stylePanelMarkAt = Date.now();
+          touchStylePanel();
+          setWbsUsagePlacement(kind, hidden ? 'pop' : 'off');
+          if (hidden) applyUsageSliderStyle();
           applyUsageLayout();
+          // 立刻重绘面板，别等下一拍轮询：「隐藏」的激活态要跟着落点一起变，
+          // 否则面板显示的还是上一次的选中项，用户会以为没生效。
+          syncUsageSliderConfig();
         }
       });
       var stats = popover.querySelector('.wbs-session-usage-stats');

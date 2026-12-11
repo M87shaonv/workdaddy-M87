@@ -681,6 +681,8 @@ test('设置模式不依赖完成按钮，齿轮、Esc 与外部点击均退出�
   const sliderConfig = node();
   const controls = node();
   const state = { configuring: false, pinned: true, sliderConfig: null };
+  // 隐藏/取消隐藏要真正改落点，沙箱里用一个可写的小表代替 localStorage。
+  const placement = { contextSlider: 'pop', thinkingSlider: 'pop' };
   const styleTarget = {};
   let savedStyle = null;
   let emptyChecks = 0;
@@ -699,11 +701,11 @@ test('设置模式不依赖完成按钮，齿轮、Esc 与外部点击均退出�
       target.addEventListener(type, fn, capture);
     },
     closeUsageModelMenu() {},
-    // 打开样式面板时要挑一条滑条当默认作用对象。
-    wbsUsagePlacement() { return 'pop'; },
+    // 打开样式面板时要挑一条滑条当默认作用对象，隐藏/恢复也要能改得动。
+    wbsUsagePlacement(key) { return placement[key] || 'pop'; },
     applyUsageLayout() {},
     updateUsageLiveText() {},
-    setWbsUsagePlacement() {},
+    setWbsUsagePlacement(key, value) { placement[key] = value; },
     setWbsUsagePref(key, value) { if (key === 'sliderStyle') savedStyle = value; },
     applyUsageSliderStyle() {},
     syncUsageSliderConfig() {},
@@ -765,6 +767,20 @@ test('设置模式不依赖完成按钮，齿轮、Esc 与外部点击均退出�
   assert.equal(state.configuring, true, '选完样式仍停留在设置模式');
   // 切换样式只换样式：面板必须继续挂着，用户还能接着比下一套。
   assert.equal(sliderConfig.hidden, false, '切换样式不收起面板');
+  assert.equal(placement.contextSlider, 'pop', '选样式同时把该滑条放回小窗');
+
+  // 「隐藏」是开关：再点一次就是取消隐藏，不能只写 off 没有回路。
+  sliderConfig.attributes['data-kind'] = 'context';
+  const hideItem = { closest(selector) { return selector === '[data-usage-slider-hide]' ? this : null; } };
+  sliderConfig.listeners.click({ target: hideItem });
+  assert.equal(placement.contextSlider, 'off', '点隐藏把这条滑条关掉');
+  assert.equal(sliderConfig.hidden, false, '点隐藏不收起面板');
+  sliderConfig.listeners.click({ target: hideItem });
+  assert.equal(placement.contextSlider, 'pop', '再点一次取消隐藏');
+  // 隐藏态下直接选样式：同样必须恢复显示。
+  placement.contextSlider = 'off';
+  sliderConfig.listeners.click({ target: styleButton });
+  assert.equal(placement.contextSlider, 'pop', '选样式即取消隐藏');
 });
 
 test('机器人入口只依赖输入工具条，空会话与固定状态都保持可见', () => {
