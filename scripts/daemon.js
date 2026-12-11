@@ -23,6 +23,7 @@
 'use strict';
 
 const http = require('http');
+const dns = require('dns');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -206,6 +207,7 @@ const {
   workbuddyModelsFile,
   listOfficialModels,
   readOfficialModel,
+  readModelBackup,
   deleteOfficialModels,
   listModelBackups,
   backupOfficialModel,
@@ -795,6 +797,10 @@ function redactDiagnosticText(value, maxLength = 2500) {
     .replace(/(authorization\s*[:=]\s*)(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[^\s,"']+/ig, '$1[redacted]')
     .replace(/((?:set-)?cookie\s*[:=]\s*)[^\r\n]+/ig, '$1[redacted]')
     .replace(/([?&](?:wbSeedToken|seedToken|access_token|refresh_token|token)=)[^&\s"']+/ig, '$1[redacted]')
+    // accountSnapshot 是 WorkBuddy 首屏 hydrate 的身份 JSON（uid/昵称/企业信息），
+    // 会随导航 URL 进入日志与诊断；整段按查询参数脱敏，不留可还原的片段。
+    .replace(/([?&](?:accountSnapshot|oneidAccountId|enterpriseId|enterpriseName|enterpriseUserName|nickname)=)[^&\s"']+/ig, '$1[redacted]')
+    .replace(/(["']?(?:accountSnapshot|oneidAccountId|enterpriseId|enterpriseName|enterpriseUserName|nickname)["']?\s*[:=]\s*["']?)[^"'\s,}\]]+/ig, '$1[redacted]')
     .replace(/(["']?(?:wbSeedToken|seedToken)["']?\s*[:=]\s*["']?)[^"'\s,}\]]+/ig, '$1[redacted]')
     .replace(/(^|[^\d])(1[3-9]\d{9})(?!\d)/g, (match, prefix, phone) => prefix + phone.slice(0, 3) + '****' + phone.slice(-4))
     .replace(/(["']?(?:access.?token|refresh.?token|token|cookie|password|api.?key|secret)["']?\s*[:=]\s*)"[^"\r\n]*"/ig, '$1"[redacted]"')
@@ -1087,7 +1093,7 @@ function updateDebug(stage, details) {
   const scrub = (value, key = '') => {
     const lower = String(key).toLowerCase();
     if (/token|cookie|authorization|secret|password|private.?key|access.?token/.test(lower)) return '[redacted]';
-    if (typeof value === 'string') return value.length > 1200 ? value.slice(0, 1200) + '…' : value;
+    if (typeof value === 'string') return redactDiagnosticText(value, 1200);
     if (Array.isArray(value)) return value.map((item) => scrub(item));
     if (value && typeof value === 'object') {
       return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, scrub(v, k)]));
@@ -3463,8 +3469,10 @@ async function applyUpdateOnce() {
     });
     return new Promise((resolve, reject) => {
       let settled = false;
+      // 把已校验的摘要一起传下去：脚本在 pkexec/sudo 提权之后还要在 root 侧
+      // 复制到私有目录再复核一次，堵住「校验完成后、dpkg 执行前」的替换窗口。
       const child = spawn('bash', [
-        scriptPath, debPath, PROFILE.id, DATA_DIR, String(ACTUAL_PORT), applyLog, attempt.id, __dirname,
+        scriptPath, debPath, PROFILE.id, DATA_DIR, String(ACTUAL_PORT), applyLog, attempt.id, __dirname, checked.digest,
       ], { detached: true, stdio: 'ignore', cwd: os.tmpdir() });
       child.once('error', (error) => {
         if (settled) return;
@@ -4742,7 +4750,6 @@ function waitForPageReadyThenDispatch(pageSessionId, attempt = 0) {
 }
 
 function dispatchAutomationEvent(type, detail = {}) {
-  if (PROFILE.capabilities.automations === false) return;
   const eventType = String(type || '').trim();
   if (!['pageReady', 'pageLoaded', 'accountSwitched', 'panelOpened'].includes(eventType)) return;
   const canonicalType = eventType === 'pageReady' ? 'pageReady' : eventType;
@@ -4902,7 +4909,16 @@ function injectionTrustProfile() {
     const binary = resolveWorkBuddyBinary();
     if (binary) root = path.win32.dirname(binary);
   } catch (e) {
-    log('[cdp] 解析客户端安装目录失败，沿用 profile 安装根: ' + e.message);
+    // 版本化/非标准安装下启动桩与 versions\<版本>\*-app.exe 会同时运行，
+    // 唯一性校验因此失败。此时只信任带 resources\ 的 Electron 实体宿主，
+    // 且必须唯一，避免把注入面放宽到任意目录。
+    const host = resolveElectronHostDirectory();
+    if (host) {
+      root = host;
+      log('[cdp] 多实例安装目录无法唯一判定，改用 Electron 实体进程目录: ' + root);
+    } else {
+      log('[cdp] 解析客户端安装目录失败，沿用 profile 安装根: ' + e.message);
+    }
   }
   if (root && root !== path.win32.dirname(PROFILE.appPath)) {
     log('[cdp] 注入安装根按实际客户端目录解析: ' + root);
@@ -4912,6 +4928,26 @@ function injectionTrustProfile() {
   const profile = root ? { ...PROFILE, installRoot: root } : PROFILE;
   injectionTrustProfileCache = { at: now, profile };
   return profile;
+}
+
+// 枚举当前 profile 的运行进程，返回唯一的 Electron 实体宿主目录（含 resources\）。
+// 只有启动桩与实体进程并存、唯一性校验失败时才被调用。
+function resolveElectronHostDirectory() {
+  let processes = [];
+  try { processes = enumerationProcessList(enumerateWindowsWorkBuddyProcesses()); } catch (_) { return ''; }
+  const hosts = new Map();
+  for (const item of processes) {
+    const name = String(item && item.Name || '').toLowerCase();
+    if (!PROFILE_BINARY_NAMES.has(name) || !/-app\.exe$/i.test(name)) continue;
+    let executable = '';
+    try { executable = resolveWindowsExecutable(item.ExecutablePath); } catch (_) { continue; }
+    const dir = path.win32.dirname(executable);
+    try {
+      if (!fs.existsSync(path.win32.join(dir, 'resources'))) continue;
+    } catch (_) { continue; }
+    hosts.set(dir.toLowerCase(), dir);
+  }
+  return hosts.size === 1 ? Array.from(hosts.values())[0] : '';
 }
 
 function onCdpEvent(method, params) {
@@ -17799,6 +17835,141 @@ function handleApi(req, res) {
       }
     });
   }
+  // 模型探测的目标地址校验（V-07）：daemon 会把用户配置里的 API Key 作为
+  // Bearer 发出去，必须阻止把凭据射向云元数据、内网和保留地址；回环地址只
+  // 允许字面 localhost/127.x/::1（本机 Ollama/LM Studio 属合法用法），
+  // 防止公网域名解析到回环的 DNS rebinding。
+  function ipv4ToInt(ip) {
+    return ip.split('.').reduce((acc, part) => ((acc << 8) + Number(part)) >>> 0, 0) >>> 0;
+  }
+  function ipv4InCidr(ip, base, bits) {
+    const mask = bits === 0 ? 0 : (0xFFFFFFFF << (32 - bits)) >>> 0;
+    return (ipv4ToInt(ip) & mask) === (ipv4ToInt(base) & mask);
+  }
+  // IPv6 统一解析成 8 组 16 位整数再分类：URL 会把 [::ffff:10.0.0.5] 规范化成
+  // [::ffff:a00:5]，只匹配点分形式的正则会把映射地址误判为 public。
+  function ipv6Groups(address) {
+    const value = String(address || '').toLowerCase().split('%')[0];
+    if (!value.includes(':')) return null;
+    const halves = value.split('::');
+    if (halves.length > 2) return null;
+    const parsePart = (part) => {
+      if (!part) return [];
+      const groups = part.split(':');
+      const out = [];
+      for (let i = 0; i < groups.length; i += 1) {
+        const group = groups[i];
+        if (i === groups.length - 1 && group.includes('.')) {
+          const v4 = group.split('.').map(Number);
+          if (v4.length !== 4 || v4.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+          out.push((v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]);
+          continue;
+        }
+        if (!/^[0-9a-f]{1,4}$/.test(group)) return null;
+        out.push(parseInt(group, 16));
+      }
+      return out;
+    };
+    const head = parsePart(halves[0]);
+    if (!head) return null;
+    if (halves.length === 2) {
+      const tail = parsePart(halves[1]);
+      if (!tail) return null;
+      const missing = 8 - head.length - tail.length;
+      if (missing < 1) return null;
+      return head.concat(new Array(missing).fill(0), tail);
+    }
+    return head.length === 8 ? head : null;
+  }
+  function classifyProbeAddress(address) {
+    const value = String(address || '').toLowerCase().replace(/^\[|\]$/g, '');
+    const version = net.isIP(value);
+    if (!version) return 'unknown';
+    if (version === 4) {
+      if (ipv4InCidr(value, '0.0.0.0', 8) || ipv4InCidr(value, '127.0.0.0', 8)) return 'loopback';
+      if (ipv4InCidr(value, '169.254.0.0', 16)) return 'link-local';
+      if (ipv4InCidr(value, '100.64.0.0', 10)) return 'cgnat';
+      if (ipv4InCidr(value, '10.0.0.0', 8) || ipv4InCidr(value, '172.16.0.0', 12) || ipv4InCidr(value, '192.168.0.0', 16)) return 'private';
+      if (ipv4InCidr(value, '224.0.0.0', 4) || ipv4InCidr(value, '240.0.0.0', 4)) return 'reserved';
+      return 'public';
+    }
+    const groups = ipv6Groups(value);
+    if (!groups) return 'unknown';
+    if (groups.every((group) => group === 0)) return 'loopback';
+    // ::ffff:0:0/96（IPv4 映射）按内嵌 IPv4 重新分类，hex 与点分写法一致处理。
+    if (groups.slice(0, 5).every((group) => group === 0) && groups[5] === 0xffff) {
+      return classifyProbeAddress(`${groups[6] >> 8}.${groups[6] & 0xff}.${groups[7] >> 8}.${groups[7] & 0xff}`);
+    }
+    if (groups.slice(0, 7).every((group) => group === 0) && groups[7] === 1) return 'loopback';
+    if ((groups[0] & 0xffc0) === 0xfe80) return 'link-local';
+    if ((groups[0] & 0xfe00) === 0xfc00) return 'private';
+    if ((groups[0] & 0xff00) === 0xff00) return 'reserved';
+    return 'public';
+  }
+  const MODEL_PROBE_ALLOW_PRIVATE = /^(1|true|yes)$/i.test(String(process.env.WBSWITCH_MODEL_PROBE_ALLOW_PRIVATE || ''));
+  async function assertProbeTargetAllowed(rawUrl) {
+    const hostname = String(rawUrl.hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+    let addresses = [];
+    if (net.isIP(hostname)) {
+      addresses = [hostname];
+    } else {
+      try {
+        addresses = (await dns.promises.lookup(hostname, { all: true, verbatim: true })).map((item) => item.address);
+      } catch (_) {
+        throw new Error('模型 URL 域名无法解析: ' + hostname);
+      }
+    }
+    if (!addresses.length) throw new Error('模型 URL 域名无法解析: ' + hostname);
+    const allowed = [];
+    for (const address of addresses) {
+      const kind = classifyProbeAddress(address);
+      if (kind === 'public') { allowed.push(address); continue; }
+      if (kind === 'loopback') {
+        if (hostname === 'localhost' || net.isIP(hostname)) { allowed.push(address); continue; }
+        throw new Error('模型 URL 域名解析到回环地址，已拒绝探测');
+      }
+      if (MODEL_PROBE_ALLOW_PRIVATE && (kind === 'private' || kind === 'unknown')) { allowed.push(address); continue; }
+      throw new Error('模型 URL 指向内网/保留地址，已拒绝探测（确需探测内网模型服务时设置 WBSWITCH_MODEL_PROBE_ALLOW_PRIVATE=1）');
+    }
+    return allowed;
+  }
+  // 把校验通过的地址固定给本次探测连接，避免连接时再次解析域名被 DNS 重绑定
+  // 换成内网地址（校验与使用必须基于同一组解析结果）。
+  function pinnedProbeLookup(addresses) {
+    return (hostname, options, callback) => {
+      const records = addresses.map((address) => ({ address, family: net.isIP(address) || 4 }));
+      if (options && typeof options === 'object' && options.all) {
+        process.nextTick(callback, null, records);
+        return;
+      }
+      process.nextTick(callback, null, records[0].address, records[0].family);
+    };
+  }
+  // 用 http/https 发起探测：可注入固定 DNS 结果，且不会自动跟随重定向。
+  function probeHttpRequest(target, method, headers, lookup, timeoutMs) {
+    return new Promise((resolve, reject) => {
+      let parsed;
+      try { parsed = new URL(target); } catch (e) { reject(e); return; }
+      const mod = parsed.protocol === 'https:' ? require('https') : require('http');
+      const req = mod.request({
+        protocol: parsed.protocol,
+        hostname: parsed.hostname.replace(/^\[|\]$/g, ''),
+        port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+        path: parsed.pathname + parsed.search,
+        method,
+        headers,
+        lookup,
+        timeout: timeoutMs,
+      }, (res) => {
+        res.resume();
+        res.on('error', reject);
+        res.on('end', () => resolve({ status: res.statusCode || 0 }));
+      });
+      req.on('timeout', () => req.destroy(new Error('请求超时')));
+      req.on('error', reject);
+      req.end();
+    });
+  }
   // 模型连通测试：只返回网络/HTTP 状态，不记录或回传 URL 查询参数、API Key 等敏感内容。
   // 大多数 OpenAI 兼容服务的根路径不响应（404），因此按候选顺序探测真实端点：
   //   {base}/models → {base}/v1/models（base 未带版本前缀时）→ base 本身。
@@ -17808,6 +17979,12 @@ function handleApi(req, res) {
     let base = String(model && model.url || '').trim().replace(/\/+$/, '');
     if (!/^https?:\/\//i.test(base)) throw new Error('模型 URL 仅支持 http/https');
     if (/\/chat\/completions$/i.test(base)) base = base.replace(/\/chat\/completions$/i, '');
+    let parsedBase;
+    try { parsedBase = new URL(base); } catch (_) { throw new Error('模型 URL 不是有效地址'); }
+    if (!/^https?:$/.test(parsedBase.protocol)) throw new Error('模型 URL 仅支持 http/https');
+    // 校验阶段解析出的地址直接固定给后续连接，防止 DNS 重绑定。
+    const allowedAddresses = await assertProbeTargetAllowed(parsedBase);
+    const resolvePinned = pinnedProbeLookup(allowedAddresses);
     const headers = { Accept: 'application/json, text/plain, */*', 'User-Agent': 'WorkDaddy probe/1.0' };
     if (model.apiKey) headers.Authorization = 'Bearer ' + String(model.apiKey);
     const candidates = [base + '/models'];
@@ -17818,9 +17995,9 @@ function handleApi(req, res) {
     for (const target of candidates) {
       let response = null;
       try {
-        response = await fetch(target, { method: 'HEAD', headers, redirect: 'manual', signal: AbortSignal.timeout(6000) });
+        response = await probeHttpRequest(target, 'HEAD', headers, resolvePinned, 6000);
         if (response.status === 405 || response.status === 501) {
-          response = await fetch(target, { method: 'GET', headers, redirect: 'manual', signal: AbortSignal.timeout(6000) });
+          response = await probeHttpRequest(target, 'GET', headers, resolvePinned, 6000);
         }
       } catch (e) {
         lastError = (e && e.message) || String(e);
@@ -17844,8 +18021,9 @@ function handleApi(req, res) {
     return { status: lastStatus, reachable: false, authorized: false, message };
   }
 
-  // 模型管理：列表返回供模型页 UI 展示的摘要（apiKey 明文，供 cell/编辑弹窗直接展示；
-  // 仅本机 loopback 服务，不写日志、不上传）。备份文件保留完整配置，参考 docs 下工作流说明。
+  // 模型管理：列表返回供模型页 UI 展示的摘要。apiKey 默认脱敏（与 lib.maskApiKey
+  // 一致），只有用户在编辑弹窗里显式点击「显示」才通过 /api/models/reveal
+  // 单条取回明文，避免密钥随列表响应进入 DOM、诊断日志或截图。
   if (req.method === 'GET' && p === '/api/models') {
     let official = [];
     let officialError = null;
@@ -17855,6 +18033,22 @@ function handleApi(req, res) {
       officialError = e.message;
     }
     return json(res, 200, { ok: true, file: workbuddyModelsFile(), official, officialError, backups: listModelBackups(DATA_DIR), imports: listInstalledModelSources(PROFILE.id) });
+  }
+  // 单条密钥明文：必须显式 POST 并指定 backupId 或 index，属于用户主动操作。
+  if (req.method === 'POST' && p === '/api/models/reveal') {
+    return readBody(req).then((body) => {
+      try {
+        const backupId = typeof (body && body.backupId) === 'string' ? body.backupId.trim() : '';
+        if (backupId) {
+          const { record } = readModelBackup(DATA_DIR, backupId);
+          return json(res, 200, { ok: true, apiKey: String(record.model.apiKey || '') });
+        }
+        const model = readOfficialModel(workbuddyModelsFile(), Number(body && body.index));
+        return json(res, 200, { ok: true, apiKey: String(model.apiKey || '') });
+      } catch (e) {
+        return json(res, 400, { ok: false, error: e.message });
+      }
+    });
   }
   if (req.method === 'POST' && p === '/api/models/import') {
     return readBody(req).then((body) => {
@@ -20322,7 +20516,6 @@ function startScheduledScopedRun(task, event) {
 
 function runAutomationSchedules() {
   if (automationScheduleTimer) { clearTimeout(automationScheduleTimer); automationScheduleTimer = null; }
-  if (PROFILE.capabilities.automations === false) return;
   try {
     const now = Date.now();
     const currentUid = String((currentAccount() || {}).uid || '').trim();
@@ -20360,7 +20553,6 @@ function runAutomationSchedules() {
 }
 // 任务增删改、账号切换后立即重新计算下一次触发时间，避免等待最长 60 秒。
 function wakeAutomationScheduler() {
-  if (PROFILE.capabilities.automations === false) return;
   if (automationScheduleTimer) clearTimeout(automationScheduleTimer);
   automationScheduleTimer = setTimeout(runAutomationSchedules, 50);
   automationScheduleTimer.unref && automationScheduleTimer.unref();

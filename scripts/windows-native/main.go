@@ -444,7 +444,7 @@ func helperAppDir() string {
 		return dir
 	}
 	dir, _ := executableDir()
-	return dir
+	return resolveAppDir(dir)
 }
 
 func acquireMutex(profile string) (syscall.Handle, bool, error) {
@@ -467,6 +467,111 @@ func executableDir() (string, error) {
 		exe = resolved
 	}
 	return filepath.Dir(exe), nil
+}
+
+// resolveAppDir 兼容两种本地入口：发布包/便携包根目录（EXE 与 scripts/ 同级），
+// 以及 build-windows-native.ps1 的默认输出位置（EXE 直接落在 scripts/ 内）。
+// 后者的 EXE 目录本身就叫 scripts，原样当安装根会去找 scripts\scripts\runtime\node\node.exe。
+func resolveAppDir(exeDir string) string {
+	if pathExists(filepath.Join(exeDir, "scripts", "win-launcher.js")) {
+		return exeDir
+	}
+	if pathExists(filepath.Join(exeDir, "win-launcher.js")) {
+		if parent := filepath.Dir(exeDir); pathExists(filepath.Join(parent, "scripts", "win-launcher.js")) {
+			return parent
+		}
+	}
+	return exeDir
+}
+
+func pathExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info != nil
+}
+
+// isSourceTree 判断目录是不是源码检出。scripts/runtime/ 是构建产物且被 .gitignore
+// 忽略，只有 build-win-zip.sh 打包时才写进临时暂存目录；发布包里没有 .git。
+func isSourceTree(appDir string) bool {
+	return pathExists(filepath.Join(appDir, ".git"))
+}
+
+// sourceTreeFallbackNode 只给源码树兜底，返回空串表示没有可用运行时。
+// 顺序与 scripts/launcher.cmd 一致：环境变量指定 → WorkBuddy 托管运行时 → PATH。
+func sourceTreeFallbackNode(appDir string) string {
+	if !isSourceTree(appDir) {
+		return ""
+	}
+	if override := strings.TrimSpace(os.Getenv("WBSWITCH_NODE")); override != "" && pathExists(override) {
+		return override
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		best, bestName := "", ""
+		for _, dir := range []string{".workbuddy", ".workbuddy-ai"} {
+			versions := filepath.Join(home, dir, "binaries", "node", "versions")
+			entries, err := os.ReadDir(versions)
+			if err != nil {
+				continue
+			}
+			for _, entry := range entries {
+				if !entry.IsDir() {
+					continue
+				}
+				candidate := filepath.Join(versions, entry.Name(), "node.exe")
+				if !pathExists(candidate) {
+					continue
+				}
+				if best == "" || versionNameGreater(entry.Name(), bestName) {
+					best, bestName = candidate, entry.Name()
+				}
+			}
+		}
+		if best != "" {
+			return best
+		}
+	}
+	if resolved, err := exec.LookPath("node.exe"); err == nil {
+		return resolved
+	}
+	return ""
+}
+
+// versionNameGreater 按数字段比较托管运行时目录名（如 22.23.4-6），
+// 避免 9.11.0 按字典序被排到 22.23.4 之后。
+func versionNameGreater(a, b string) bool {
+	as, bs := versionSegments(a), versionSegments(b)
+	for i := 0; i < len(as) || i < len(bs); i++ {
+		av, bv := 0, 0
+		if i < len(as) {
+			av = as[i]
+		}
+		if i < len(bs) {
+			bv = bs[i]
+		}
+		if av != bv {
+			return av > bv
+		}
+	}
+	return a > b
+}
+
+func versionSegments(name string) []int {
+	segments := make([]int, 0, 4)
+	current, digits := 0, 0
+	for _, r := range name {
+		if r >= '0' && r <= '9' {
+			current = current*10 + int(r-'0')
+			digits++
+			continue
+		}
+		if digits > 0 {
+			segments = append(segments, current)
+			current, digits = 0, 0
+		}
+	}
+	if digits > 0 {
+		segments = append(segments, current)
+	}
+	return segments
 }
 
 func normalizeProfile(profile string) string {
@@ -1389,13 +1494,26 @@ func runNodeLauncher(appDir, profile string) int {
 	}
 	node := filepath.Join(appDir, "scripts", "runtime", "node", "node.exe")
 	launcher := filepath.Join(appDir, "scripts", "win-launcher.js")
-	if _, err := os.Stat(node); err != nil {
-		messageBox(productName(profile), "安装文件不完整：找不到内置 Node.js。请重新安装。", mbOK|mbIconError)
-		return exitFailure
-	}
 	if _, err := os.Stat(launcher); err != nil {
 		messageBox(productName(profile), "安装文件不完整：找不到启动脚本。请重新安装。", mbOK|mbIconError)
 		return exitFailure
+	}
+	if _, err := os.Stat(node); err != nil {
+		// 源码树里 scripts/runtime/ 是构建产物（.gitignore 忽略），不存在是常态，
+		// 不能按“安装损坏”报错；发布包没有 .git，仍然走严格检查。
+		fallback := sourceTreeFallbackNode(appDir)
+		if fallback == "" {
+			message := "安装文件不完整：找不到内置 Node.js。请重新安装。"
+			if isSourceTree(appDir) {
+				message = "未找到 Node 运行时。\n\n请安装 Node.js 22 及以上版本后重试，或改用 scripts\\launcher.cmd 启动。"
+			}
+			messageBox(productName(profile), message, mbOK|mbIconError)
+			return exitFailure
+		}
+		node = fallback
+		if logFile != nil {
+			fmt.Fprintln(logFile, "node fallback:", node)
+		}
 	}
 
 	for {
@@ -1589,6 +1707,7 @@ func main() {
 	if err != nil {
 		os.Exit(exitFailure)
 	}
+	appDir = resolveAppDir(appDir)
 	profile := readProfile(appDir)
 	if handled, code := helperMain(appDir, profile); handled {
 		os.Exit(code)

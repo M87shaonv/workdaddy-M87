@@ -27,8 +27,9 @@ const SESSION_DB_UNREADABLE = 'SESSION_DB_UNREADABLE';
 // 重试几次，别把一次瞬时故障直接暴露成“缺少数据库”。
 const READ_RETRY_DELAYS_MS = [50, 150, 400];
 // 只读连接默认 busy_timeout=0，客户端正在写库时读会立刻 SQLITE_BUSY。
-// node:sqlite 是同步驱动，等待期间会阻塞 daemon 事件循环，因此只给较短窗口。
-const READ_BUSY_TIMEOUT_MS = 2000;
+// node:sqlite 是同步驱动，等待期间会阻塞 daemon 事件循环，因此只给较短窗口；
+// 必须小于 READ_RETRY_BUDGET_MS，否则单次等待就会吃掉整个重试预算。
+const READ_BUSY_TIMEOUT_MS = 750;
 // 写路径（run/transaction）必须给同一个锁等待预算：官方客户端占库时，写操作
 // 应当等它释放再成功，而不是立刻 SQLITE_BUSY 把整次写入退化成失败。
 const WRITE_BUSY_TIMEOUT_MS = 8000;

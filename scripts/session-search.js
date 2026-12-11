@@ -56,7 +56,9 @@ function normalizeTimestamp(value) {
 }
 
 function validSessionId(id) {
-  return typeof id === 'string' && !!id && !/[/\\\x00]/.test(id) && id !== '.' && id !== '..';
+  // 与 daemon / session-sync 同一口径；会话 id 只接受普通文件名字符。
+  return typeof id === 'string' && !!id && id.length <= 200 &&
+    !/[/\\\x00-\x1f\x7f<>:"|?*]/.test(id) && id !== '.' && id !== '..';
 }
 
 function ftsPhrase(query) {

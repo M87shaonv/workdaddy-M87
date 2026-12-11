@@ -50,12 +50,15 @@ function createCreditHistorySync(options) {
     const at = clock().getTime();
     if (!force && lastPersistAt && at - lastPersistAt < persistIntervalMs) return;
     lastPersistAt = at;
-    const tmp = options.cacheFile + '.tmp';
+    const tmp = options.cacheFile + '.tmp-' + process.pid + '-' + randomUUID().slice(0, 8);
     try {
       fs.mkdirSync(path.dirname(options.cacheFile), { recursive: true, mode: 0o700 });
       fs.writeFileSync(tmp, JSON.stringify({ version: CREDIT_HISTORY_CACHE_VERSION, daily: Array.from(cache.values()) }), { mode: 0o600 });
       fs.renameSync(tmp, options.cacheFile);
-    } catch (_) { /* In-memory results remain usable if disk is unavailable. */ }
+    } catch (_) {
+      try { fs.unlinkSync(tmp); } catch (_) {}
+      /* In-memory results remain usable if disk is unavailable. */
+    }
   }
   let job = null;
   let completion = Promise.resolve({ running: false });

@@ -221,7 +221,13 @@ async function receiveSessionUpload(input, directory, options = {}) {
     }
     throw error;
   }
-  requiredPassword(meta.password);
+  try {
+    requiredPassword(meta.password);
+  } catch (error) {
+    // 密码缺失/无效时不再读剩余字节，必须销毁输入流，避免连接和临时缓冲悬挂。
+    try { input.destroy(); } catch (_) {}
+    throw error;
+  }
   if (meta.targetUid !== undefined && typeof meta.targetUid !== 'string') throw new Error('无效的账号归属');
   const file = path.join(directory, crypto.randomUUID() + '.wds');
   try {

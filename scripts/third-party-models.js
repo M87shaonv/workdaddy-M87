@@ -7,7 +7,7 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const { createSessionDb } = require('./session-db');
-const { readModelsFile, writeModelsFile } = require('./lib');
+const { readModelsFile, writeModelsFile, maskApiKey } = require('./lib');
 const MAX_PROVIDERS = 2000;
 const MAX_MODELS = 5000;
 const MAX_JSON_BYTES = 16 * 1024 * 1024;
@@ -266,8 +266,10 @@ function createThirdPartyImport(options) {
       const snapshot = crypto.randomUUID();
       snapshots.set(snapshot, { created: now(), rows: data.rows });
       const usable = data.rows.filter(row => row && row.model);
+      // 预览只用于勾选，界面只展示供应商/模型名/URL；apiKey 一律脱敏回传，
+      // 真实凭据保留在服务端快照里，导入时按 key 取用。
       return { snapshot, models: usable.map(row => ({ key: row.key, providerKey: row.providerKey, provider: row.provider, appType: row.appType,
-        id: row.model.id, name: row.model.name || row.provider, url: row.model.url || '', apiKey: row.model.apiKey || '' })) };
+        id: row.model.id, name: row.model.name || row.provider, url: row.model.url || '', apiKey: maskApiKey(row.model.apiKey) })) };
     },
     async import(body) {
       if (!body) throw new Error('未选择有效模型');

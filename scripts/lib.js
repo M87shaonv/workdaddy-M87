@@ -1143,16 +1143,16 @@ function maskApiKey(apiKey) {
   return `${prefix}${'•'.repeat(middleLength)}${suffix}`;
 }
 
-// 模型列表摘要。默认脱敏 apiKey；UI 需要明文展示（模型页 cell / 编辑弹窗）时传 { revealKey: true }。
-function sanitizeModel(model, opts) {
+// 模型列表摘要。apiKey 一律脱敏；需要明文时由 daemon 的 /api/models/reveal
+// 单条返回，避免列表响应把密钥带进 DOM、诊断日志或截图。
+function sanitizeModel(model) {
   const value = model && typeof model === 'object' && !Array.isArray(model) ? model : {};
-  const revealKey = !!(opts && opts.revealKey);
   return {
     id: String(value.id || value.name || ''),
     name: String(value.name || value.id || ''),
     vendor: String(value.vendor || ''),
     url: String(value.url || '').split('?')[0].split('#')[0],
-    apiKey: revealKey ? String(value.apiKey || '') : maskApiKey(value.apiKey),
+    apiKey: maskApiKey(value.apiKey),
     supportsToolCall: !!value.supportsToolCall,
     supportsImages: !!value.supportsImages,
     supportsReasoning: !!value.supportsReasoning,
@@ -1222,7 +1222,7 @@ function listModelBackups(dataDir) {
       const { record } = readModelBackup(dataDir, backupId);
       const model = record.model;
       const id = typeof model.id === 'string' ? model.id.trim() : '';
-      const summary = sanitizeModel(model, { revealKey: true });
+      const summary = sanitizeModel(model);
       records.push({ backupId, createdAt: record.createdAt || null, ...summary, id });
     } catch (_) {
       // Ignore damaged files in the list; an explicit enable/delete still reports an error.
@@ -1241,7 +1241,9 @@ function listModelBackups(dataDir) {
 
 function listOfficialModels(file = workbuddyModelsFile()) {
   const parsed = readModelsFile(file);
-  return parsed.models.map((model, index) => Object.assign({ index }, sanitizeModel(model, { revealKey: true })));
+  // 列表默认脱敏：apiKey 会随面板 DOM、诊断日志和截图一起流动，明文只在用户
+  // 显式点击「显示」时通过 /api/models/reveal 单条返回。
+  return parsed.models.map((model, index) => Object.assign({ index }, sanitizeModel(model)));
 }
 
 function readOfficialModel(file = workbuddyModelsFile(), index) {
@@ -1307,6 +1309,10 @@ function editModelBackup(dataDir, backupId, patch) {
   for (const field of ['id', 'name', 'url', 'apiKey']) {
     if (!Object.prototype.hasOwnProperty.call(input, field)) continue;
     if (typeof input[field] !== 'string' || input[field].length > 20000) throw new Error(`模型${field}格式无效`);
+    // 列表接口返回的是脱敏值；把脱敏串写回配置会把真实密钥永久破坏。
+    if (field === 'apiKey' && input[field].includes('•')) {
+      throw new Error('apiKey 不能保存脱敏值，请重新输入或先点击显示明文');
+    }
     model[field] = input[field];
   }
   const modelId = String(model.id || model.name || '').trim();
@@ -1381,7 +1387,7 @@ function importModels(targetFile, sourceFile) {
     imported.push(name);
   }
   if (imported.length) writeModelsFile(target, target.models);
-  return { imported, skipped, official: target.models.map((model, index) => Object.assign({ index }, sanitizeModel(model, { revealKey: true }))) };
+  return { imported, skipped, official: target.models.map((model, index) => Object.assign({ index }, sanitizeModel(model))) };
 }
 
 function metaIntegrityError(file, error, detail) {

@@ -19,6 +19,7 @@ const bridgeSource = readSource('renderer-api-bridge.js');
 const accountBridgeSource = readSource('account-bridge.js');
 const updateServiceSource = readSource('update-service.js');
 const zipScript = readSource('build-win-zip.sh');
+const nativeScript = readSource('build-windows-native.ps1');
 const profiles = require('../profiles.js');
 const { releaseVersion, compareVersions } = require('../update-service.js');
 
@@ -137,6 +138,10 @@ test('原生启动器用目录模式编译并带图标资源，便携版 EXE 不
   assert.match(zipScript, /GO111MODULE=off/, '启动器必须在 GOPATH 模式下按包目录编译');
   assert.match(zipScript, /-o "\$NATIVE_LAUNCHER" \.\/scripts\/windows-native(?!\/)/, '必须编译包目录而不是 main.go');
   assert.doesNotMatch(zipScript, /-o "\$NATIVE_LAUNCHER" \.\/scripts\/windows-native\/main\.go/, '不能再用文件列表模式编译');
+  // 开发脚本也是入口：按 main.go 编译同样会丢掉 rsrc.syso，本地双击的 EXE 会变白纸。
+  assert.match(nativeScript, /GO111MODULE = 'off'/, 'build-windows-native.ps1 必须用目录模式编译');
+  assert.match(nativeScript, /'\.\/scripts\/windows-native'/, 'build-windows-native.ps1 必须编译包目录而不是 main.go');
+  assert.doesNotMatch(nativeScript, /-o \$OutputPath \$source/, 'build-windows-native.ps1 不能再用文件列表模式编译');
 
   const sysoPath = path.join(root, 'windows-native', 'rsrc.syso');
   assert.ok(fs.existsSync(sysoPath), '缺少 windows-native/rsrc.syso，EXE 会没有图标');
@@ -208,3 +213,11 @@ test('发布脚本给内部函数传参必须与函数声明一致', () => {
   }
   assert.deepEqual(problems, [], '传了未声明的参数，PowerShell 会在运行到那一步时直接失败');
 });
+// 发布包只带运行期文件：测试、Inno 脚本、Go 源码与构建脚本不能随包分发。
+test('build-win-zip.sh 剔除开发资产且保留运行期入口', () => {
+  assert.match(zipScript, /for dev_dir in test win windows-native macos-app-shell/);
+  assert.match(zipScript, /rm -rf "\$STAGE\/scripts\/\$dev_dir"/);
+  assert.match(zipScript, /\/build-\*/);
+  assert.match(zipScript, /apply-update\.vbs windows-process-boundary\.ps1 launcher\.cmd/, '运行期入口必须硬校验存在');
+});
+

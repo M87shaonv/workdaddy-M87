@@ -7,7 +7,8 @@ const path = require('node:path');
 const test = require('node:test');
 
 const journal = require('../shared-pool-journal.js');
-const { renameWithRetry } = require('../atomic-file-write.js');
+const atomic = require('../atomic-file-write.js');
+const { renameWithRetry } = atomic;
 
 // journal 是去重前的「操作计划」，rename 前必须先把内容刷盘：否则断电后可能
 // 留下一个空 journal，下一次启动会把「状态未知」误判成「没有未完成的操作」。
@@ -154,4 +155,41 @@ test('renameWithRetry 只对 Windows 瞬时错误做短间隔重试', () => {
     sleep: () => { throw new Error('非 Windows 不应重试'); },
   }), { code: 'EBUSY' });
   assert.equal(nonWindowsCalls, 1);
+});
+
+test('replaceFileWithRetry 在 rename 前 fsync，且重试有 2 秒总预算', () => {
+  const events = [];
+  const syncedFs = {
+    openSync() { events.push('open'); return 7; },
+    writeFileSync(fd) { assert.equal(fd, 7); events.push('write'); },
+    fchmodSync() { events.push('fchmod'); },
+    fsyncSync() { events.push('fsync'); },
+    closeSync() { events.push('close'); },
+    renameSync() { events.push('rename'); },
+    unlinkSync() {},
+    chmodSync() {},
+  };
+  atomic.replaceFileWithRetry('/tmp/wbs-atomic.json', '{}', 0o600, {
+    fs: syncedFs, platform: 'win32', suffix: () => 'test', sleep: () => {},
+  });
+  assert.ok(events.indexOf('write') < events.indexOf('fsync'), '必须先写完再 fsync');
+  assert.ok(events.indexOf('fsync') < events.indexOf('rename'), 'rename 前必须落盘');
+  assert.ok(events.indexOf('fsync') < events.indexOf('close'), 'fsync 必须在 close 之前');
+
+  let calls = 0;
+  const sleeps = [];
+  assert.throws(() => atomic.replaceFileWithRetry('/tmp/wbs-atomic-busy.json', '{}', 0o600, {
+    platform: 'win32',
+    suffix: () => 'test',
+    fs: {
+      writeFileSync() {},
+      renameSync() { calls += 1; throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' }); },
+      unlinkSync() {},
+      chmodSync() {},
+    },
+    sleep: (ms) => sleeps.push(ms),
+  }), { code: 'EBUSY' });
+  const total = sleeps.reduce((sum, ms) => sum + ms, 0);
+  assert.ok(total <= 2000, '同步重试总时长必须封顶在 2 秒，实际 ' + total + 'ms');
+  assert.ok(calls <= 40, '重试次数必须下降，实际 ' + calls);
 });

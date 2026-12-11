@@ -491,6 +491,21 @@ try {
   }
   New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
   Set-ApplyStage 'extract'
+  # 解包前先校验条目：绝对路径、上级目录（..）和盘符一律拒绝，避免被替换的
+  # 更新包借 Expand-Archive 写出目标目录之外（zip-slip）。
+  Add-Type -AssemblyName System.IO.Compression.FileSystem | Out-Null
+  $zip = [IO.Compression.ZipFile]::OpenRead($SrcPackage)
+  try {
+    foreach ($entry in $zip.Entries) {
+      $entryName = [string]$entry.FullName
+      if ([string]::IsNullOrWhiteSpace($entryName)) { continue }
+      if ($entryName -match '^[\\/]' -or $entryName -match '(^|[\\/])\.\.([\\/]|$)' -or $entryName -match ':') {
+        throw "更新包包含非法路径条目: $entryName"
+      }
+    }
+  } finally {
+    $zip.Dispose()
+  }
   Expand-Archive -LiteralPath $SrcPackage -DestinationPath $tmpDir -Force
   $srcRoot = $tmpDir
   if (-not (Test-Path (Join-Path $tmpDir 'scripts\daemon.js'))) {
