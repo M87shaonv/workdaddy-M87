@@ -158,9 +158,14 @@ function writeAutomations(dataDir, items) {
   readAutomations(dataDir);
   fs.mkdirSync(dataDir, { recursive: true });
   const file = storePath(dataDir);
-  const tmp = file + '.tmp-' + process.pid;
-  fs.writeFileSync(tmp, JSON.stringify(items, null, 2) + '\n', { mode: 0o600 });
-  fs.renameSync(tmp, file);
+  const tmp = file + '.tmp-' + process.pid + '-' + require('node:crypto').randomBytes(6).toString('hex');
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(items, null, 2) + '\n', { mode: 0o600 });
+    fs.renameSync(tmp, file);
+  } catch (error) {
+    try { fs.unlinkSync(tmp); } catch (_) {}
+    throw error;
+  }
 }
 
 let automationRuntime = {};

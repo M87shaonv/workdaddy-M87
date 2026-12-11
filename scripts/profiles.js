@@ -196,6 +196,11 @@ const CAPABILITY_MATRIX = {
       overrides: { 'workbuddy-ai': false, 'codebuddy-intl': false },
       reason: '两个国际版官方未提供每日成长任务，国内版保留该能力。',
     },
+    officialWebsite: {
+      defaultValue: 'https://www.workbuddy.cn',
+      overrides: { 'workbuddy-ai': 'https://www.workbuddy.ai', 'codebuddy-intl': 'https://www.codebuddy.ai' },
+      reason: '「官网/成长中心」外链必须跟随产品区域；CodeBuddy CN 的成长中心路由只在 WorkBuddy 站点实现，因此国内两条产品线共用默认值。',
+    },
     builtinAutomations: {
       defaultValue: true,
       overrides: { 'workbuddy-ai': false, 'codebuddy-intl': false },

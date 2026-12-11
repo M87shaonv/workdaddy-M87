@@ -236,3 +236,28 @@ test('发布流水线包含便携包冒烟 job，且不阻塞既有发布流程'
   assert.match(workflow, /期望 12 个发布资产/);
   assert.match(workflow, /\$zips\.Count -ne 6/);
 });
+// 安全回归：模型探测的 SSRF 闸门、密钥默认脱敏与诊断 PII 脱敏必须留在服务端。
+test('模型探测拦截内网目标，密钥默认脱敏，诊断不再落 accountSnapshot PII', () => {
+  const lib = fs.readFileSync(path.join(root, 'scripts', 'lib.js'), 'utf8');
+  assert.match(daemon, /function assertProbeTargetAllowed/, '模型探测必须先校验目标地址');
+  assert.match(daemon, /function ipv6Groups/, 'IPv6 必须归一化成字节组后再分类');
+  assert.match(daemon, /groups\[5\] === 0xffff/, 'IPv4 映射 IPv6 必须按内嵌地址重新分类');
+  assert.match(daemon, /pinnedProbeLookup/, '校验后的地址必须固定给连接，防止 DNS 重绑定');
+  assert.doesNotMatch(daemon, /fetch\(target, \{/, '探测请求不能再用 fetch 二次解析域名');
+  assert.match(daemon, /WBSWITCH_MODEL_PROBE_ALLOW_PRIVATE/, '内网探测必须有显式开关');
+  assert.match(daemon, /169\.254\.0\.0/, '链路本地/云元数据地址必须被拒绝');
+  assert.match(daemon, /p === '\/api\/models\/reveal'/, '明文密钥只能走显式 reveal 接口');
+  assert.doesNotMatch(daemon, /sanitizeModel\([^)]*revealKey: true/, '列表接口不能再直接返回明文');
+  assert.doesNotMatch(lib, /revealKey: true/, 'lib 内不再有明文列表调用');
+  assert.match(lib, /apiKey 不能保存脱敏值/, '脱敏值不能写回配置');
+  assert.match(daemon, /accountSnapshot\|oneidAccountId\|enterpriseId/, '诊断脱敏必须覆盖 accountSnapshot 身份字段');
+});
+
+// 更新包解包前必须校验条目，杜绝 zip-slip。
+test('apply-update.ps1 在 Expand-Archive 前校验 zip 条目', () => {
+  const apply = fs.readFileSync(path.join(root, 'scripts', 'apply-update.ps1'), 'utf8');
+  assert.match(apply, /ZipFile\]::OpenRead/, '必须先读取条目清单');
+  assert.match(apply, /非法路径条目/, '绝对路径和 .. 条目必须拒绝');
+  assert.ok(apply.indexOf('OpenRead') < apply.indexOf('Expand-Archive -LiteralPath'), '校验必须在解包之前');
+});
+

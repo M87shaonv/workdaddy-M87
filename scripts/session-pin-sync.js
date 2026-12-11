@@ -1,6 +1,7 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 
 // Only IDs are retained, never conversation contents or account credentials.
 // Separate from official storage: this is a delivery queue, not a pin authority.
@@ -12,7 +13,16 @@ function createSessionPinSync({ file, read, resolve, apply }) {
   const clean = ids => [...new Set((Array.isArray(ids) ? ids : []).filter(id => typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(id)))];
   const save = () => {
     fs.mkdirSync(path.dirname(file), { recursive:true, mode:0o700 });
-    const temp=file+'.tmp'; fs.writeFileSync(temp, JSON.stringify({ ...state, version:1 }), {mode:0o600}); fs.renameSync(temp,file);
+    // 固定 .tmp 名在崩溃残留后会被下一次写入覆盖，两个进程并发时还会交错；
+    // 用 pid + 随机后缀，失败时清掉自己的半成品。
+    const temp=file+'.tmp-'+process.pid+'-'+crypto.randomBytes(6).toString('hex');
+    try {
+      fs.writeFileSync(temp, JSON.stringify({ ...state, version:1 }), {mode:0o600});
+      fs.renameSync(temp,file);
+    } catch (error) {
+      try { fs.unlinkSync(temp); } catch (_) {}
+      throw error;
+    }
   };
   const key = (source, target, sourceId, targetId) => JSON.stringify([source,target,sourceId,targetId]);
   async function capture(uid) {

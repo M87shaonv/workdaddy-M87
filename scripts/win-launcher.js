@@ -1959,11 +1959,22 @@ function nativeStartupExitCode(error) {
   return error && [11, 12, 13, 14, 15].includes(error.exitCode) ? error.exitCode : 4;
 }
 
+// 原生入口拉起 daemon 用的 node。内置运行时是构建产物（scripts/runtime/ 被
+// .gitignore 忽略，只有打包时才生成），源码树里必然没有；此时沿用启动本脚本的
+// 运行时（Go 启动器已按托管运行时/PATH 兜底选过）。发布包没有 .git，行为不变。
+function resolveSpawnNode() {
+  const bundled = path.join(SCRIPTS_DIR, 'runtime', 'node', 'node.exe');
+  if (fs.existsSync(bundled)) return bundled;
+  if (!fs.existsSync(path.join(WORKDADDY_APP_DIR, '.git'))) return '';
+  return process.execPath;
+}
+
 async function nativeStartupMain() {
   try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch (_) {}
   log('原生启动入口: scripts=' + SCRIPTS_DIR + ' data=' + DATA_DIR + ' pid=' + process.pid);
-  const nodeBin = path.join(SCRIPTS_DIR, 'runtime', 'node', 'node.exe');
-  if (!fs.existsSync(nodeBin)) throw new Error('安装文件不完整：缺少内置 Node.js');
+  const nodeBin = resolveSpawnNode();
+  if (!nodeBin) throw new Error('未找到 Node 运行时');
+  if (nodeBin !== path.join(SCRIPTS_DIR, 'runtime', 'node', 'node.exe')) log('未找到内置 Node.js，改用当前运行时: ' + nodeBin);
 
   await configureCdpPort();
   await configureUiPort();

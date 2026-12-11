@@ -203,6 +203,30 @@ cp scripts/Stop-WorkDaddy.cmd "$STAGE/Stop-WorkDaddy.cmd"
 printf 'portable\n' > "$STAGE/WorkDaddy.portable"
 # 3.2) scripts\ 本体（含 node_modules/ws、builtin）
 cp -R scripts "$STAGE/scripts"
+# 3.2a) 剔除只服务于开发/构建的资产。旧实现整目录复制，59 个测试文件、Inno 脚本、
+#      Go 源码、macOS 外壳和构建脚本全部随包分发；发布物只需要运行期文件。
+for dev_dir in test win windows-native macos-app-shell; do
+  rm -rf "$STAGE/scripts/$dev_dir"
+done
+rm -f "$STAGE/scripts"/build-* \
+      "$STAGE/scripts"/check-* \
+      "$STAGE/scripts"/clean-release.js \
+      "$STAGE/scripts"/ci-annotate-log.js \
+      "$STAGE/scripts"/release-plan.js \
+      "$STAGE/scripts"/prepare-win-install.ps1 \
+      "$STAGE/scripts"/smoke-portable.ps1 \
+      "$STAGE/scripts"/verify-win.cmd \
+      "$STAGE/scripts"/make-icon.py \
+      "$STAGE/scripts"/make-setup.cmd \
+      "$STAGE/scripts"/WorkDaddyLauncher.exe 2>/dev/null || true
+# 运行期入口一个都不能少：漏删/误删会比多打包更隐蔽，这里硬校验。
+for runtime_file in daemon.js win-launcher.js watchdog.js inject.js profiles.js \
+  apply-update.ps1 apply-update.vbs windows-process-boundary.ps1 launcher.cmd; do
+  if [ ! -s "$STAGE/scripts/$runtime_file" ]; then
+    echo "错误：打包剔除后缺少运行期文件 scripts/${runtime_file}" >&2
+    exit 2
+  fi
+done
 # 内置资产直接写入 staging，避免修改源码树，也确保最终 ZIP/Setup.exe 一定包含它们。
 rm -rf "$STAGE/scripts/builtin"
 mkdir -p "$STAGE/scripts/builtin"

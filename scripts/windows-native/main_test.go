@@ -10,6 +10,85 @@ import (
 	"testing"
 )
 
+func TestResolveAppDirNormalizesScriptsEntry(t *testing.T) {
+	root := t.TempDir()
+	scripts := filepath.Join(root, "scripts")
+	if err := os.MkdirAll(scripts, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(scripts, "win-launcher.js"), []byte("//"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// 发布包布局：EXE 与 scripts/ 同级。
+	if got := resolveAppDir(root); !samePath(got, root) {
+		t.Fatalf("packaged root changed: %q", got)
+	}
+	// build-windows-native.ps1 默认输出：EXE 落在 scripts/ 内，安装根应是父目录。
+	if got := resolveAppDir(scripts); !samePath(got, root) {
+		t.Fatalf("scripts entry not normalised to app root: %q", got)
+	}
+	// 既没有 scripts/win-launcher.js 也没有 win-launcher.js 时保持原样。
+	other := t.TempDir()
+	if got := resolveAppDir(other); !samePath(got, other) {
+		t.Fatalf("unrelated dir rewritten: %q", got)
+	}
+}
+
+func TestSourceTreeFallbackOnlyAppliesToCheckouts(t *testing.T) {
+	if got := sourceTreeFallbackNode(t.TempDir()); got != "" {
+		t.Fatalf("non-checkout must not fall back to a foreign runtime: %q", got)
+	}
+	checkout := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(checkout, ".git"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if !isSourceTree(checkout) {
+		t.Fatal("checkout not detected")
+	}
+	stub := filepath.Join(checkout, "custom-node.exe")
+	if err := os.WriteFile(stub, []byte("stub"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WBSWITCH_NODE", stub)
+	if got := sourceTreeFallbackNode(checkout); !samePath(got, stub) {
+		t.Fatalf("explicit WBSWITCH_NODE ignored: %q", got)
+	}
+}
+
+func TestSourceTreeFallbackFindsRealRuntime(t *testing.T) {
+	checkout := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(checkout, ".git"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WBSWITCH_NODE", "")
+	got := sourceTreeFallbackNode(checkout)
+	if got == "" {
+		t.Skip("本机没有托管 Node，也没有 PATH 里的 node.exe")
+	}
+	if !strings.HasSuffix(strings.ToLower(got), "node.exe") {
+		t.Fatalf("fallback did not resolve a node.exe: %q", got)
+	}
+	if !pathExists(got) {
+		t.Fatalf("fallback returned a missing path: %q", got)
+	}
+}
+
+func TestVersionNameGreaterComparesNumerically(t *testing.T) {
+	for _, item := range []struct {
+		a, b string
+		want bool
+	}{
+		{"22.23.4-6", "9.11.0", true},
+		{"9.11.0", "22.23.4-6", false},
+		{"22.23.4-6", "22.23.4-6", false},
+		{"22.10.0", "22.9.0", true},
+	} {
+		if got := versionNameGreater(item.a, item.b); got != item.want {
+			t.Errorf("%s > %s = %v, want %v", item.a, item.b, got, item.want)
+		}
+	}
+}
+
 func TestStartupFailureMessagesPreserveFailureCategory(t *testing.T) {
 	for _, item := range []struct {
 		code int

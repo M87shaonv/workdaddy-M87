@@ -83,9 +83,10 @@ test('宿主外观镜像覆盖 CodeBuddy 的 workbench 标记', () => {
   assert.match(injectSource, /wbsHostMirror\.external = true/);
   // 主题真的翻转时才重新接管，避免 maximized 之类的 class 抖动抢回控制权。
   assert.match(injectSource, /wbsHostMirror\.hostDark !== info\.dark/);
-  // 注入即执行，且 workbench 晚到时补一次。
+  // 注入即执行，且 workbench 晚到时补一次；重复注入必须先拆掉上一轮监听。
   assert.match(injectSource, /\n  wbsObserveHostAppearance\(\);/);
-  assert.match(injectSource, /if \(!wbsHostWorkbench\(\)\) setTimeout\(wbsObserveHostAppearance, 800\);/);
+  assert.match(injectSource, /if \(!wbsHostWorkbench\(\)\) window\.__wbsHostAppearanceTimer = setTimeout\(wbsObserveHostAppearance, 800\);/);
+  assert.match(injectSource, /window\.__wbsHostAppearanceHandles = handles/, '观察器/媒体查询句柄必须登记，供下次注入拆除');
 });
 
 test('面板主题判定复用同一套宿主探测', () => {

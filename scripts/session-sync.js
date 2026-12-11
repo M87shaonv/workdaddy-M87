@@ -429,7 +429,10 @@ function readSnapshot(root, id, aliases = [], cache = null) {
 }
 
 function validSessionId(id) {
-  return typeof id === 'string' && !!id && !/[/\\\x00]/.test(id) && id !== '.' && id !== '..';
+  // 与 daemon 的 isValidSessionId 保持同一口径：控制字符与 Windows 保留字符
+  // 一律拒绝，避免同一份 id 在面板能删、在同步侧却能穿过路径拼接。
+  return typeof id === 'string' && !!id && id.length <= 200 &&
+    !/[/\\\x00-\x1f\x7f<>:"|?*]/.test(id) && id !== '.' && id !== '..';
 }
 
 function sameFileStat(expected, actual, size = actual.size) {

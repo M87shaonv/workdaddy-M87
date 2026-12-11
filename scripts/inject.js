@@ -3037,11 +3037,27 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     } catch (_) {}
   }
   function wbsObserveHostAppearance() {
+    // 注入脚本没有统一 teardown；重复注入时观察器、matchMedia 回调和补挂定时器
+    // 不能在 window 上叠加。每次重建前先拆掉上一轮登记在 window 上的句柄。
+    var previous = window.__wbsHostAppearanceHandles;
+    if (previous) {
+      try { previous.observer && previous.observer.disconnect(); } catch (_) {}
+      try { previous.bodyObserver && previous.bodyObserver.disconnect(); } catch (_) {}
+      try { previous.removeScheme && previous.removeScheme(); } catch (_) {}
+    }
+    if (window.__wbsHostAppearanceTimer) {
+      clearTimeout(window.__wbsHostAppearanceTimer);
+      window.__wbsHostAppearanceTimer = null;
+    }
+    var handles = { observer: null, bodyObserver: null, removeScheme: null };
+    window.__wbsHostAppearanceHandles = handles;
+    wbsHostMirror.observer = null;
+    wbsHostMirror.bodyObserver = null;
     wbsSyncHostAppearance();
     try {
       var wb = document.querySelector('.monaco-workbench');
-      if (wb && !wbsHostMirror.observer && typeof MutationObserver === 'function') {
-        wbsHostMirror.observer = new MutationObserver(function () {
+      if (wb && typeof MutationObserver === 'function') {
+        handles.observer = new MutationObserver(function () {
           var info = wbsHostWorkbench();
           if (!info) return;
           // class 变化很多（maximized 等）；只有深浅色真的翻转才重新接管。
@@ -3051,16 +3067,18 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           }
           wbsSyncHostAppearance();
         });
-        wbsHostMirror.observer.observe(wb, { attributes: true, attributeFilter: ['class'] });
+        handles.observer.observe(wb, { attributes: true, attributeFilter: ['class'] });
+        wbsHostMirror.observer = handles.observer;
       }
       // 官方主题切换只改 body 的 vscode-* 标记，workbench 的 class 不一定会变，
       // 因此 body 也要监听，面板才能和官方同时切到浅色/深色。
       var body = document.body;
-      if (body && !wbsHostMirror.bodyObserver && typeof MutationObserver === 'function') {
-        wbsHostMirror.bodyObserver = new MutationObserver(function () {
+      if (body && typeof MutationObserver === 'function') {
+        handles.bodyObserver = new MutationObserver(function () {
           wbsSyncHostAppearance();
         });
-        wbsHostMirror.bodyObserver.observe(body, { attributes: true, attributeFilter: ['class', 'data-vscode-theme-kind', 'data-vscode-theme-name'] });
+        handles.bodyObserver.observe(body, { attributes: true, attributeFilter: ['class', 'data-vscode-theme-kind', 'data-vscode-theme-name'] });
+        wbsHostMirror.bodyObserver = handles.bodyObserver;
       }
     } catch (_) {}
     try {
@@ -3072,14 +3090,19 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           wbsHostMirror.theme = null;
           wbsSyncHostAppearance();
         };
-        if (mq.addEventListener) mq.addEventListener('change', onScheme);
-        else if (mq.addListener) mq.addListener(onScheme);
+        if (mq.addEventListener) {
+          mq.addEventListener('change', onScheme);
+          handles.removeScheme = function () { try { mq.removeEventListener('change', onScheme); } catch (_) {} };
+        } else if (mq.addListener) {
+          mq.addListener(onScheme);
+          handles.removeScheme = function () { try { mq.removeListener(onScheme); } catch (_) {} };
+        }
       }
     } catch (_) {}
   }
   wbsObserveHostAppearance();
-  // 客户端加载顺序不确定：workbench 还没出现时再补一次（幂等）。
-  if (!wbsHostWorkbench()) setTimeout(wbsObserveHostAppearance, 800);
+  // 客户端加载顺序不确定：workbench 还没出现时再补一次（幂等，会先拆旧监听）。
+  if (!wbsHostWorkbench()) window.__wbsHostAppearanceTimer = setTimeout(wbsObserveHostAppearance, 800);
 
   // IDE 与 Agents 共用下方的 WorkDaddy 面板；旧浮层不再调用。
   function injectCodeBuddyIdeMode() {
@@ -4549,6 +4572,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
   function esc(t) { return String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
   function escAttr(t) { return esc(t).replace(/"/g, '&quot;').replace(/'/g, '&#39;'); }
+  // 选择器值转义：只转义双引号时，反斜杠/] 仍会破坏选择器（SyntaxError）。
+  function cssEscapeValue(v) {
+    var text = String(v == null ? '' : v);
+    if (typeof CSS !== 'undefined' && CSS && typeof CSS.escape === 'function') return CSS.escape(text);
+    return text.replace(/["\\\]]/g, '\\$&');
+  }
 
   // 每个积分段只归入一个剩余天数桶；缺失有效期的余额不展示，不猜测到期日。
   function summarizeCreditDays(accounts, now) {
@@ -9175,7 +9204,32 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       style: 1, offset: 1, 'stop-color': 1, 'stop-opacity': 1, x1: 1, x2: 1, y1: 1, y2: 1,
       gradientUnits: 1, gradientTransform: 1, patternUnits: 1, patternContentUnits: 1,
       patternTransform: 1, spreadMethod: 1, href: 1, 'xlink:href': 1 };
+    // 图片资源（<img src>）允许 http/https/data:image 以及安装目录里的 file:
+    // （Kimi 等品牌图标是 asar 内的 svg）。file: 只用于图片加载，绝不用于
+    // href/xlink:href 或 style 里的 url()，避免把本机文件引到可执行引用上。
     var USAGE_ICON_URL = /^(?:https?:|file:|data:image\/)/i;
+    var USAGE_ICON_REFERENCE = /^(?:https?:|data:image\/)/i;
+    var USAGE_ICON_STYLE_PROPS = { fill: 1, stroke: 1, 'stroke-width': 1, 'stroke-linecap': 1,
+      'stroke-linejoin': 1, 'fill-opacity': 1, 'stroke-opacity': 1, 'stop-color': 1,
+      'stop-opacity': 1, opacity: 1, color: 1, 'font-size': 1, 'text-anchor': 1,
+      'paint-order': 1, 'shape-rendering': 1 };
+    function usageIconSafeReference(value) {
+      var text = String(value || '').trim();
+      if (!text) return false;
+      if (text.charAt(0) === '#') return true; // 同文档 fragment（渐变/pattern 引用）
+      if (USAGE_ICON_REFERENCE.test(text)) return true;
+      // 相对路径没有协议，不会变成 javascript:/file:，允许。
+      return !/^[a-z][a-z0-9+.-]*:/i.test(text);
+    }
+    function usageIconStyleText(prop, value) {
+      if (!USAGE_ICON_STYLE_PROPS[prop]) return '';
+      var text = String(value);
+      // 只允许数字/颜色/函数式绘制值；出现 : ; { } < > 或 url(远程) 一律丢弃，
+      // 防止通过 style 值再拼出新的属性或外部请求。
+      if (!/^[#a-zA-Z0-9(),.%\s+-]*$/.test(text)) return '';
+      if (/url\(\s*['"]?(?!#)/i.test(text)) return '';
+      return text;
+    }
     // 单色档位图标（currentColor 的 SVG）当图片加载会变黑，必须走 mask 才好跟随文字色。
     var USAGE_ICON_MASK_SRC = /\/model-icon\/wb-[A-Za-z0-9_-]+\.svg(?:[?#\s"']|$)/i;
     function usageIconAttrName(key) {
@@ -9243,7 +9297,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           for (var cssKey in value) {
             if (!Object.prototype.hasOwnProperty.call(value, cssKey)) continue;
             if (value[cssKey] === null || value[cssKey] === undefined) continue;
-            css += String(cssKey).replace(/[A-Z]/g, function (ch) { return '-' + ch.toLowerCase(); }) + ':' + value[cssKey] + ';';
+            var cssProp = String(cssKey).replace(/[A-Z]/g, function (ch) { return '-' + ch.toLowerCase(); });
+            var cssValue = usageIconStyleText(cssProp, value[cssKey]);
+            if (!cssValue) continue;
+            css += cssProp + ':' + cssValue + ';';
           }
           if (css) attrs += ' style="' + css.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;') + '"';
           continue;
@@ -9252,6 +9309,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (value === null || value === undefined || kind === 'object' || kind === 'function' || kind === 'boolean') continue;
         var name = usageIconAttrName(key);
         if (!USAGE_ICON_ATTRS[name]) continue;
+        if (name === 'href' || name === 'xlink:href') {
+          if (!usageIconSafeReference(value)) continue;
+        } else if (name === 'src' && !USAGE_ICON_URL.test(String(value).trim())) {
+          continue;
+        }
         attrs += ' ' + name + '="' + String(value)
           .replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;') + '"';
       }
@@ -9261,73 +9323,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // React Compiler 组件（CodeBuddy CN）只有一个 useMemoCache 依赖。
     // 用假的 W.c / c.jsx 重新执行组件源码，产出纯静态 SVG；按源码缓存，
     // 菜单每次展开不重复求值。拿不到就安静返回空串。
+    // 注意：这里不再保留「Blob + 动态 import」的兜底——那是为了绕过宿主的
+    // Trusted Types 而设计的，等于注入层主动规避页面的 CSP。宿主启用
+    // Trusted Types 时 new Function 会被拦下，此时直接降级首字母牌。
     var USAGE_COMPILED_ICON_CACHE = Object.create(null);
-    // CodeBuddy CN 启用了 Trusted Types（require-trusted-types-for 'script'），
-    // 注入脚本里的 new Function 会被 CSP 拦下（EvalError）。Blob 动态 import
-    // 不受 Trusted Types 限制，用它把组件源码当 ES 模块跑一遍，异步拿到静态 SVG。
-    var USAGE_ICON_IMPORT_CACHE = Object.create(null);
-    var USAGE_ICON_IMPORT_PENDING = Object.create(null);
-    function usageIconImportCompile(type) {
-      if (typeof type !== 'function' || typeof Blob !== 'function' ||
-          typeof URL === 'undefined' || !URL.createObjectURL) return;
-      var source = '';
-      try { source = Function.prototype.toString.call(type); } catch (_e) { return; }
-      if (!source || source.indexOf('react.memo_cache_sentinel') < 0) return;
-      if (USAGE_ICON_IMPORT_CACHE[source] || USAGE_ICON_IMPORT_PENDING[source]) return;
-      USAGE_ICON_IMPORT_PENDING[source] = true;
-      var moduleSource =
-        'const __jsx = (tag, attrs) => ({ type: tag, props: attrs || {} });\n' +
-        'const c = { jsx: __jsx, jsxs: __jsx, jsxDEV: __jsx };\n' +
-        'const W = { c: (size) => { const cache = new Array(size);\n' +
-        '  for (let i = 0; i < size; i++) cache[i] = Symbol.for("react.memo_cache_sentinel");\n' +
-        '  return cache; } };\n' +
-        'export default (' + source + ');\n';
-      var url = '';
-      try {
-        url = URL.createObjectURL(new Blob([moduleSource], { type: 'text/javascript' }));
-      } catch (_e) {
-        delete USAGE_ICON_IMPORT_PENDING[source];
-        return;
-      }
-      import(url).then(function (mod) {
-        delete USAGE_ICON_IMPORT_PENDING[source];
-        try { URL.revokeObjectURL(url); } catch (_e) {}
-        var markup = '';
-        try {
-          if (mod && typeof mod.default === 'function') markup = usageIconMarkup(mod.default({}, null), 0);
-        } catch (_e) { markup = ''; }
-        if (!markup) return;
-        USAGE_ICON_IMPORT_CACHE[source] = markup;
-        usageIconAsyncReady();
-      }, function () {
-        delete USAGE_ICON_IMPORT_PENDING[source];
-        try { URL.revokeObjectURL(url); } catch (_e) {}
-      });
-    }
-    // 异步图标就绪：作废一次性图标缓存，重绘已打开的菜单/小窗与消息卡。
-    function usageIconAsyncReady() {
-      if (conversationUsage.iconRefreshTimer) return;
-      conversationUsage.iconRefreshTimer = setBuildTimeout(function () {
-        conversationUsage.iconRefreshTimer = null;
-        conversationUsage.modelIcons = null;
-        if (conversationUsage.modelMenu && !conversationUsage.modelMenu.hidden) {
-          try { renderUsageModelMenu(true); } catch (_e) {}
-        }
-        if (conversationUsage.popover && !conversationUsage.popover.hidden) {
-          try { renderUsageOverlaySections(conversationUsage.state); } catch (_e) {}
-        }
-        if (conversationUsage.state) {
-          try { renderConversationUsage(conversationUsage.state); } catch (_e) {}
-        }
-      }, 80);
-    }
     function usageIconCompilerMarkup(type, props) {
       if (typeof type !== 'function') return '';
       var source = '';
       try { source = Function.prototype.toString.call(type); } catch (_e) { return ''; }
       if (!source || source.indexOf('react.memo_cache_sentinel') < 0) return '';
-      // 已经通过 Blob 模块编译好的图标直接返回，不再尝试被 CSP 拦截的 new Function。
-      if (USAGE_ICON_IMPORT_CACHE[source]) return USAGE_ICON_IMPORT_CACHE[source];
       if (Object.prototype.hasOwnProperty.call(USAGE_COMPILED_ICON_CACHE, source)) {
         var cached = USAGE_COMPILED_ICON_CACHE[source];
         // 空串不进缓存：首帧求值失败时如果缓存了空值，后续每次渲染都会
@@ -9354,9 +9358,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var component = factory(fakeRuntime, fakeJsx);
         markup = usageIconMarkup(component(props || {}, null), 0);
       } catch (_e) {
-        // CN 的 Trusted Types 会禁用 new Function；改走 Blob 模块异步编译。
+        // 宿主启用 Trusted Types 时 new Function 会被 CSP 拦下，直接降级首字母牌；
+        // 不再用 Blob + import 绕 CSP。
         markup = '';
-        usageIconImportCompile(type);
       }
       if (Object.keys(USAGE_COMPILED_ICON_CACHE).length > 80) USAGE_COMPILED_ICON_CACHE = Object.create(null);
       if (markup) USAGE_COMPILED_ICON_CACHE[source] = markup;
@@ -13365,7 +13369,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         // 新版队列组件订阅 ConversationController.promptQueue store，
         // 不直接订阅 adapter._notifyQueueUpdate。把官方 RPC 返回的真实快照同步给当前会话 store。
         var roots = [
-          document.querySelector('.cr-document[data-root-id="' + String(sessionId).replace(/"/g, '\\"') + '"]'),
+          document.querySelector('.cr-document[data-root-id="' + cssEscapeValue(sessionId) + '"]'),
           document.querySelector('.conversation-shell'),
           document.querySelector('#root > div'),
         ];
@@ -15208,6 +15212,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     var OFFICIAL_GROWTH_TARGET = '/profile/growth-center?fromSource=gwzcw.15291246.15291246.15291246&utm_medium=cpc&utm_id=gwzcw.15291246.15291246.15291246';
 
     function officialWebsiteOrigin() {
+      // 官网入口跟随 profile 能力表（profiles.js 的 officialWebsite），不在注入
+      // 脚本里按 PROFILE_ID 写死域名；旧 daemon 未下发时再按产品兜底。
+      var configured = CAPS.officialWebsite;
+      if (typeof configured === 'string' && /^https:\/\//i.test(configured)) {
+        return configured.replace(/\/+$/, '');
+      }
       if (PROFILE_ID === 'workbuddy-ai') return 'https://www.workbuddy.ai';
       if (PROFILE_ID === 'codebuddy-intl') return 'https://www.codebuddy.ai';
       // CodeBuddy CN exposes the growth APIs on codebuddy.cn, but its web
@@ -15762,7 +15772,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           '<button class="wbs-transfer-toggle" type="button" id="wbs-transfer-toggle">取消全选</button></div>' +
           '<div class="wbs-transfer-list">' + itemHtml + '</div>' : '') +
         '<label class="wbs-password-field"><span>密码' + (requirePassword ? '' : '，旧版文件可留空') + '</span>' +
-        '<input id="wbs-transfer-password" type="password" autocomplete="new-password" placeholder="' + esc(options.passwordPlaceholder || '请输入密码') + '"></label>' +
+        '<input id="wbs-transfer-password" type="password" autocomplete="new-password" placeholder="' + escAttr(options.passwordPlaceholder || '请输入密码') + '"></label>' +
         '<div class="wbs-password-hint">' + esc(options.hint || (requirePassword ? '密码不能为空，请妥善保管。' : '新版文件请输入密码。')) + '</div>' +
         '<div class="wbs-password-error" id="wbs-transfer-error" role="alert"></div>' +
         '<div class="wbs-modal-actions"><button class="wbs-modal-btn" type="button" id="wbs-transfer-cancel">取消</button>' +
@@ -20183,7 +20193,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       wireModelsPane();
       loadModels();
     }
-    // 前端脱敏：与后端 maskApiKey 一致。cell 列表展示短脱敏串，title 同样脱敏；编辑弹窗用明文原值
+    // 前端脱敏：与后端 maskApiKey 一致。列表与编辑弹窗拿到的都是脱敏串，
+    // 点「眼睛」时再向 /api/models/reveal 单条取回明文。
     function maskModelKey(apiKey) {
       var value = String(apiKey || '');
       if (!value) return '';
@@ -20659,12 +20670,28 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       key.value = item.apiKey || '';
       key.type = 'password';
       key.dataset.originalMask = item.apiKey || '';
+      var revealed = false;
       save.disabled = false;
       mask.style.display = '';
       var close = function () { mask.style.display = 'none'; };
       cancel.onclick = close;
       mask.onclick = function (event) { if (event.target === mask) close(); };
-      eye.onclick = function () { key.type = key.type === 'password' ? 'text' : 'password'; };
+      // 密钥默认脱敏：第一次点眼睛才取回明文；取回失败保持脱敏，不覆盖用户已输入的内容。
+      eye.onclick = function () {
+        if (key.type === 'text' || revealed) { key.type = key.type === 'password' ? 'text' : 'password'; return; }
+        eye.disabled = true;
+        api('/api/models/reveal', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ backupId: backupId }) })
+          .then(function (data) {
+            revealed = true;
+            if (key.value === key.dataset.originalMask) {
+              key.value = data.apiKey || '';
+              key.dataset.originalMask = key.value;
+            }
+            key.type = 'text';
+          })
+          .catch(function (e) { toast('读取 API Key 失败：' + (e.message || e), true, root); })
+          .then(function () { eye.disabled = false; });
+      };
       save.onclick = function () {
         var patch = { id: id.value, name: name.value, url: url.value };
         if (key.value !== key.dataset.originalMask) patch.apiKey = key.value;
@@ -24728,7 +24755,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       try {
         var activeId = acActiveConversationId();
         var roots = [
-          activeId ? document.querySelector('.cr-document[data-root-id="' + String(activeId).replace(/"/g, '\\"') + '"]') : null,
+          activeId ? document.querySelector('.cr-document[data-root-id="' + cssEscapeValue(activeId) + '"]') : null,
           document.querySelector('.conversation-shell'),
           document.querySelector('.chat-container'),
           document.querySelector('#root > div'),

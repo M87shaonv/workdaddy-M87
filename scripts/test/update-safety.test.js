@@ -208,8 +208,18 @@ test('Linux updater installs the verified deb and restarts the new daemon', () =
   assert.match(daemon, /if \(IS_LINUX\) \{\n\s*const asset = selectReleaseAsset\(rel, \{ profileId: PROFILE\.id, deb: true, arch: process\.arch \}\);/);
   assert.match(daemon, /const debPath = path\.join\(UPDATE_DIR, updatePrefix \+ updateState\.latest \+ '\.deb'\)/);
   assert.match(daemon, /spawn\('bash', \[\n\s*scriptPath, debPath, PROFILE\.id, DATA_DIR/);
+  assert.match(daemon, /scriptPath, debPath, PROFILE\.id, DATA_DIR, String\(ACTUAL_PORT\), applyLog, attempt\.id, __dirname, checked\.digest/,
+    '必须把已校验的 SHA-256 传给安装脚本');
   const apply = readSource('apply-update-linux.sh');
-  assert.match(apply, /pkexec "\$DPKG_BIN" -i "\$DEB"/, '优先走 PolicyKit 图形授权');
+  assert.match(apply, /pkexec "\$BASH_BIN" -c "\$code" bash "\$DEB"/, '优先走 PolicyKit 图形授权');
+  assert.match(apply, /declare -f root_install/, 'root 侧逻辑必须取自内存而不是用户可写脚本文件');
+  assert.match(apply, /sha256sum -- "\$stage\/package\.deb"/, 'root 侧必须复核复制后的安装包摘要');
+  assert.match(apply, /if \[ "\$actual" != "\$expect" \]; then/, '摘要不一致必须拒绝安装');
+  assert.match(apply, /declare -f root_restore/, '回滚也必须走 root 侧内存代码');
+  assert.match(apply, /pkexec "\$BASH_BIN" -c "\$code" bash "\$ROLLBACK_TAR"/, '回滚经 bash -c 执行内存代码');
+  assert.match(apply, /case "\$first" in\n\s*-\|d\)/, '回滚包只允许普通文件与目录');
+  assert.doesNotMatch(apply, /local deb="\$1" expect="\$2" dpkg_bin="\$3" stage/, 'stage 必须是全局变量，否则 EXIT trap 清理无效');
+  assert.match(apply, /非法上级目录条目/, '回滚包必须校验条目，拒绝 .. 路径');
   assert.match(apply, /sudo -n true/, '无图形会话时允许免密 sudo');
   assert.match(apply, /setsid nohup env/, '安装后必须脱离旧 daemon 启动新版');
   assert.match(apply, /WBSWITCH_PROFILE="\$PROFILE"/, '重启时必须沿用原 profile');
