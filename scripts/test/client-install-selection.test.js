@@ -239,3 +239,55 @@ test('daemon 的进程枚举与路径记录都按安装归属收口', () => {
   assert.ok(launcher.includes('acceptBinary: (binary) => !isForeignProductInstall'), '启动器的运行进程选择也要收口');
   assert.ok(launcher.includes('envCandidate && !isForeignProductInstall'), '启动器的显式指定也要收口');
 });
+
+// 真机现象（CodeDaddy 国际版 2026-12-12）：冷启动时客户端在原生初始化阶段
+// 以 0x80000003（STATUS_BREAKPOINT）秒退，同 profile 无残留进程，启动器直接
+// 弹「启动进程异常退出」；用户手动再点一次就正常。这类偶发不能当成产品损坏。
+test('客户端异常秒退且无残留进程时自动重试一次', () => {
+  const launcher = fs.readFileSync(path.join(__dirname, '..', 'win-launcher.js'), 'utf8').replace(/\r\n/g, '\n');
+  assert.ok(launcher.includes('retriedAfterAbnormalExit'), '异常退出重试要有独立开关');
+  const retryAt = launcher.indexOf('retriedAfterAbnormalExit = true');
+  assert.ok(retryAt > 0, '重试前必须先置位，避免无限重试');
+  const branch = launcher.slice(retryAt, retryAt + 800);
+  assert.ok(branch.includes('await sleep(1500)'), '重试前要留出上一次进程退出/释放实例锁的窗口');
+  assert.ok(branch.includes('start();'), '必须重新派发启动请求');
+  assert.ok(branch.includes('continue;'), '重试后回到等待循环，不能落到抛错分支');
+  assert.equal((launcher.match(/retriedAfterAbnormalExit = true/g) || []).length, 1, '只允许重试一次');
+});
+
+// 真机现象（CodeDaddy 国际版 2026-12-12 12:38）：上一轮「运行中但没有 CDP」的实例还占着
+// 固定端口 9225，而端口探测必须早于结束旧实例（否则无法幂等识别已有 CDP），于是整轮退到
+// 系统动态端口 49712，cdp-port.json 被写成随机值，日志只剩「固定 CDP 端口均不可用」。
+// 旧实例退出后固定端口会立刻空出来，拉起新实例前必须回探回收，不能整轮用随机端口。
+test('旧实例退出后回收被占用的固定 CDP 端口', () => {
+  const launcher = fs.readFileSync(path.join(__dirname, '..', 'win-launcher.js'), 'utf8').replace(/\r\n/g, '\n');
+  const def = launcher.indexOf('async function reclaimFixedCdpPort(');
+  assert.ok(def > 0, '回收固定端口要有独立函数');
+  const body = launcher.slice(def, def + 1400);
+  assert.ok(body.includes('if (!CDP_PORT_DYNAMIC) return false;'), '只在已经退到动态端口时才回收');
+  assert.ok(body.includes('port !== dynamicPort'), '动态端口不能作为回收候选，否则又会选回随机端口');
+  assert.ok(body.includes('CDP_PORT_DYNAMIC = false;'), '回收成功必须清掉动态端口标记');
+  assert.ok(body.includes('writeCdpPortFile(port);'), '回收后要把固定端口写回 cdp-port.json');
+  assert.equal((launcher.match(/async function reclaimFixedCdpPort\(/g) || []).length, 1, '回收逻辑只允许一份');
+
+  const stopped = launcher.indexOf('WorkBuddy 已运行但没有 CDP');
+  assert.ok(stopped > 0, '必须保留「运行但没有 CDP」的精确重启分支');
+  const branch = launcher.slice(stopped, stopped + 900);
+  assert.ok(branch.includes('await stopNativeWorkBuddy();'), '分支内要先结束旧实例');
+  assert.ok(branch.includes('await reclaimFixedCdpPort();'), '结束旧实例后必须回探固定端口');
+  assert.ok(branch.indexOf('await stopNativeWorkBuddy();') < branch.indexOf('await reclaimFixedCdpPort();'),
+    '回收只能发生在旧实例退出之后，不能提前判端口可用');
+  const reclaimInBranch = branch.indexOf('await reclaimFixedCdpPort();');
+  assert.ok(stopped + reclaimInBranch < launcher.indexOf('const ok = await waitForWorkBuddyCdpNative(wb)'),
+    '回收必须发生在拉起新实例之前');
+
+  const reclaimNative = launcher.indexOf('await reclaimFixedCdpPort();');
+  assert.ok(reclaimNative < launcher.indexOf('const ok = await waitForWorkBuddyCdpNative(wb)'),
+    '原生路径：先回收端口再等待新实例的调试端口');
+  const quitAt = launcher.indexOf('await quitWorkBuddy(wb);');
+  const reclaimLegacy = launcher.lastIndexOf('await reclaimFixedCdpPort();');
+  const waitLegacy = launcher.indexOf('const ok = await waitForWorkBuddyCdp(wb);');
+  assert.ok(reclaimLegacy > quitAt, 'legacy 路径同样要在结束客户端之后回收');
+  assert.ok(reclaimLegacy < waitLegacy, 'legacy 路径：轮询端口前必须先回收固定端口');
+  assert.ok((launcher.match(/await reclaimFixedCdpPort\(\);/g) || []).length >= 2, '原生与 legacy 两条启动路径都要接上回收');
+});

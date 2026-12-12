@@ -432,6 +432,32 @@ async function configureCdpPort() {
   throw new Error('当前 profile 的固定 CDP 端口均不可用，且无法分配备用端口，无法启动 ' + PROFILE.name);
 }
 
+// 固定端口被「运行中但没有 CDP」的旧实例占着时，configureCdpPort() 只能退到系统动态端口，
+// 而端口探测发生在结束旧实例之前（顺序不能反：先确认已有 CDP 才能幂等跳过重启）。旧实例
+// 被杀掉后固定端口立刻空出来，此时不回探就会整轮挂在随机端口上：真机 2026-12-12 的
+// CodeDaddy 就是这样落到 49712，cdp-port.json 被写成随机值，端口契约与外部排障全部失真。
+// 这里只回收「固定候选里的端口」，动态端口自身不参与，避免又把随机端口选回来。
+async function reclaimFixedCdpPort() {
+  if (!CDP_PORT_DYNAMIC) return false;
+  const dynamicPort = CDP_PORT;
+  const fixedPorts = cdpPortCandidates().filter((port) => port !== dynamicPort);
+  // 结束进程后 socket 释放有毫秒级延迟，bind 探针首次失败很常见，给共 3 秒的回收窗口。
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    for (const port of fixedPorts) {
+      if (!(await isLocalPortAvailable(port))) continue;
+      CDP_PORT = port;
+      CDP_PORT_DYNAMIC = false;
+      process.env.WBSWITCH_CDP_PORT = String(port);
+      writeCdpPortFile(port);
+      log('旧实例退出后回收固定 CDP 端口: ' + port + '（放弃动态端口 ' + dynamicPort + '）');
+      return true;
+    }
+    await sleep(300);
+  }
+  log('固定 CDP 端口仍未释放，继续使用动态端口: ' + dynamicPort);
+  return false;
+}
+
 function strictPowerShellLines(cmd) {
   const utf8Command = '$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); ' + cmd;
   const result = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', utf8Command], {
@@ -1878,6 +1904,7 @@ async function waitForWorkBuddyCdpNative(binary) {
   });
   let restartedAfterHandoff = false;
   let retriedAfterUpdate = false;
+  let retriedAfterAbnormalExit = false;
   let installationChanged = false;
   let launchInstallation = null;
   let launchStartedAt = 0;
@@ -1934,6 +1961,20 @@ async function waitForWorkBuddyCdpNative(binary) {
         log('WorkBuddy 启动进程异常退出但同 profile 进程仍在运行，精确停止后重试一次');
         await stopNativeWorkBuddy();
         await sleep(1000);
+        start();
+        continue;
+      }
+      // 客户端偶尔在原生初始化阶段就带着异常码秒退（典型是 STATUS_BREAKPOINT
+      // 0x80000003），同 profile 也没有残留进程：多见于上一次会话留下的单实例锁
+      // 或用户目录锁竞争，重试一次通常就能起来。直接把异常抛给用户会让一次偶发
+      // 变成「产品坏了」的错觉，所以这里再给一次机会，但仍只重试一次。
+      if (!retriedAfterAbnormalExit) {
+        retriedAfterAbnormalExit = true;
+        const code = Number.isInteger(nativeLaunchState && nativeLaunchState.exitCode)
+          ? '0x' + (nativeLaunchState.exitCode >>> 0).toString(16).toUpperCase().padStart(8, '0')
+          : String((nativeLaunchState && nativeLaunchState.errorCode) || 'unknown');
+        log('WorkBuddy 启动进程异常退出（' + code + '）且无残留进程，重试一次');
+        await sleep(1500);
         start();
         continue;
       }
@@ -2037,6 +2078,9 @@ async function nativeStartupMain() {
       await stopNativeWorkBuddy();
       await sleep(1000);
     }
+    // 端口探测早于这里，旧实例占着的固定端口当时只能判为不可用而退到动态端口；
+    // 现在旧实例已退出，回探一次把 profile 的固定端口要回来。
+    await reclaimFixedCdpPort();
   }
 
   const ok = await waitForWorkBuddyCdpNative(wb);
@@ -2141,7 +2185,6 @@ if (require.main === module && process.argv.includes('--discover')) {
     return;
   }
 
-  log('重启 WorkBuddy（带 --remote-debugging-port=' + CDP_PORT + '，GUI 继承当前启动权限）: ' + wb);
   console.log('正在以调试模式重启 ' + PROFILE.name + '（约几秒）...');
   showWindowsNotification(WBS_BRAND, '正在打开 ' + WBS_BRAND + '，请稍等…');
 
@@ -2149,6 +2192,9 @@ if (require.main === module && process.argv.includes('--discover')) {
   // 运行或 CIM 无法证明路径，quitWorkBuddy 会 fail closed，不再执行用户可写的 UAC 脚本。
   await quitWorkBuddy(wb);
   await sleep(1000);
+  // 旧实例退出后固定端口才空出来；回探一次，避免整轮落在随机端口上。
+  await reclaimFixedCdpPort();
+  log('重启 WorkBuddy（带 --remote-debugging-port=' + CDP_PORT + '，GUI 继承当前启动权限）: ' + wb);
   const ok = await waitForWorkBuddyCdp(wb);
   if (ok) {
     await sleep(1500);

@@ -20429,12 +20429,31 @@ if (watchdogAvailable()) {
   codeReloadTimer.unref && codeReloadTimer.unref();
 }
 // 本地会话检索索引：延迟启动，避开首次会话数据库/HTTP 初始化高峰。
-const sessionSearchStartTimer = setTimeout(() => {
+// 客户端可能比 daemon 更晚就绪：CodeDaddy 冷启动要几十秒才暴露原生会话总线，
+// daemon 先起时首次扫描必然读不到会话列表。start() 内部会吞掉这个失败并复位
+// started，不补跑就要等 6 小时的定时校正，索引会一直空着。
+const SESSION_SEARCH_START_DELAYS = [3000, 5000, 15000, 30000, 60000, 120000];
+function scheduleSessionSearchStart(attempt) {
   // 首次搜索或增量索引可能已经启动过；全量扫描每个进程只跑一次。
   if (SESSION_SEARCH.status().started) return;
-  SESSION_SEARCH.start().catch((error) => log('[session-search] 后台索引失败: ' + error.message));
-}, 3000);
-sessionSearchStartTimer.unref && sessionSearchStartTimer.unref();
+  const delay = SESSION_SEARCH_START_DELAYS[attempt];
+  if (delay === undefined) return;
+  // 计时器 unref：进程退出不靠它撑着，也就不需要留一份句柄表来清理。
+  const timer = setTimeout(() => {
+    if (SESSION_SEARCH.status().started) return;
+    SESSION_SEARCH.start()
+      .then(() => {
+        // started 仍为 false 说明会话列表没读出来（客户端还没就绪），继续退避补跑。
+        if (!SESSION_SEARCH.status().started) scheduleSessionSearchStart(attempt + 1);
+      })
+      .catch((error) => {
+        log('[session-search] 后台索引失败: ' + error.message);
+        scheduleSessionSearchStart(attempt + 1);
+      });
+  }, delay);
+  timer.unref && timer.unref();
+}
+scheduleSessionSearchStart(0);
 // 本地会话检索索引的定时校正：低优先级，默认 6 小时一次。
 // 可用 WORKDADDY_SEARCH_REINDEX_HOURS 调整，限制 1–168 小时。
 const SESSION_SEARCH_REINDEX_HOURS = (() => {

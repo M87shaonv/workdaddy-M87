@@ -110,3 +110,47 @@ test('归属判定源码不写死任何版本号', () => {
   }
   assert.match(source, /versions\\\/\[\^\/\]\+/);
 });
+
+// 真机形态回归：CN 客户端装在非默认盘、目录名小写（E:/workbuddy/versions/<ver>），
+// 页面标题是 "WorkBuddy"。旧兜底 /^WorkBuddy(?:\s|$)/ 会连 "WorkBuddy AI" 一起吞，
+// 于是 AI profile 认领 CN 页面：CN 占着 9222 时国际版启动器直接绑到别人的客户端、
+// 还把它写进自己的 cdp-port.json，注入层随后以「不属于可信注入目标」拒绝，国际版起不来。
+test('CN 的 Windows 版本化页面只归 CN，AI 不得认领（真机标题形态）', () => {
+  const cnUrl = 'file:///E:/workbuddy/versions/5.13.1/resources/app.asar/renderer/index.html?locale=zh-CN';
+  const cnPage = page(cnUrl, 'WorkBuddy');
+  assert.equal(classifyTarget(cnUrl, 'WorkBuddy'), null, 'CN 的 Windows 路径不是 classify 的强信号，走标题兜底');
+  assert.equal(isTargetForProfile(cnPage, CN), true, 'CN 必须认领自己的页面');
+  assert.equal(isTargetForProfile(cnPage, AI), false, 'AI 不得认领 CN 的页面');
+
+  const previous = process.env.WBSWITCH_PROFILE;
+  process.env.WBSWITCH_PROFILE = 'workbuddy-ai';
+  try {
+    assert.equal(isTargetForProfile(cnPage, AI), false, '已绑定 AI profile 时也不得靠裸标题认领 CN 页面');
+    assert.equal(isTargetForProfile(page(cnUrl, 'WorkBuddy AI'), CN), true, 'CN 目录仍是 CN 的强信号，标题不改变归属');
+  } finally {
+    if (previous === undefined) delete process.env.WBSWITCH_PROFILE;
+    else process.env.WBSWITCH_PROFILE = previous;
+  }
+});
+
+test('AI 页面在标题兜底下只归 AI，CN 不认领', () => {
+  const aiUrl = 'file:///E:/WorkBuddyAI/versions/5.12.4/resources/app.asar/renderer/index.html?locale=zh-CN';
+  const aiPage = page(aiUrl, 'WorkBuddy AI');
+  assert.equal(isTargetForProfile(aiPage, AI), true);
+  assert.equal(isTargetForProfile(aiPage, CN), false);
+  assert.equal(isTargetForProfile(page('file:///C:/x/index.html', 'WorkBuddy AI'), CN), false, 'CN 不得认领标题带 AI 的页面');
+});
+
+test('AI 预览版落在通用 WorkBuddy 目录时，标题可自证归属', () => {
+  // 历史布局：AI 预览版装进 CN 的通用目录，路径无法区分，只能靠标题自证。
+  // 这种布局下 CN 也会按目录认领（既有取舍），实际由启动器绑定的 profile 端口消歧。
+  const preview = page('file:///C:/Users/me/AppData/Local/Programs/WorkBuddy/versions/9.9.9/resources/app.asar/renderer/index.html', 'WorkBuddy AI');
+  const previous = process.env.WBSWITCH_PROFILE;
+  process.env.WBSWITCH_PROFILE = 'workbuddy-ai';
+  try {
+    assert.equal(isTargetForProfile(preview, AI), true, 'AI 预览版仍要能被 AI 认领');
+  } finally {
+    if (previous === undefined) delete process.env.WBSWITCH_PROFILE;
+    else process.env.WBSWITCH_PROFILE = previous;
+  }
+});

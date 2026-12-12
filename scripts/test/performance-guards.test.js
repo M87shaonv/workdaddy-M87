@@ -94,11 +94,20 @@ test('小窗滑条与主题变量在无变化时不重复写 DOM', () => {
   assert.match(theme, /typeof dark === 'boolean' \? dark : usageThemeDark\(\)/, '深浅色只判定一次并复用');
 });
 
-test('折扣窗口按分钟缓存，避免每拍执行最多 1500 次分钟探测', () => {
+test('折扣窗口按分钟缓存，探测范围与步长都有明确上限', () => {
   const body = between(inject, 'function usageDiscountState(', 'function usageModelRowInfo(');
   assert.match(body, /Math\.floor\(at \/ 60000\)/, '缓存键按分钟，跨分钟自动失效');
   assert.match(body, /var cached = cache\[cacheKey\];\s*\n\s*if \(cached\) return cached;/, '命中缓存直接返回');
   assert.match(body, /if \(keys\.length > 120\)/, '缓存必须有上限');
+  assert.match(body, /var until = usageDiscountFlip\(rule, date\);/, '翻转点交给探测函数，状态函数不再自己编 24 小时');
+});
+
+test('折扣探测先 5 分钟粗探再逐分钟收敛，最多看 8 天', () => {
+  const probe = between(inject, 'function usageDiscountFlip(', 'function usageDiscountState(');
+  assert.match(inject, /var WBS_DISCOUNT_PROBE_STEP_MIN = 5;/, '粗探步长 5 分钟');
+  assert.match(inject, /WBS_DISCOUNT_PROBE_LIMIT_MIN = 8 \* 24 \* 60/, '横跨两个周末的 8 天上限');
+  assert.match(probe, /for \(var fine = step - stepMin \+ 1; fine <= step; fine\+\+\)/, '命中区间后逐分钟回退到确切那一分钟');
+  assert.match(probe, /return 0;/, '探不到边界就返回 0，绝不编一个假时刻');
 });
 
 test('流式计时扫描在空闲时降为 15 秒一次', () => {

@@ -4182,7 +4182,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '钉住小窗': 'Pin window', '取消钉住': 'Unpin', '退出设置': 'Exit edit mode',
     '显示内容已全部隐藏': 'All visible modules are hidden',
     '到侧边栏主题页的 daddy小窗 卡片，点一下要显示的项就能加回来': 'Open the Daddy window card in the side panel theme page and turn a module back on',
-    '拖动排序，点滑条换样式': 'Drag to reorder · click a slider to restyle',
     '选择模型': 'Select model', '当前会话没有可选模型列表': 'No model list in this conversation',
     '没有可用模型': 'No models available', '恢复模型': 'Restore model', '删除模型': 'Delete model',
     '恢复 {name}': 'Restore {name}',
@@ -4190,15 +4189,21 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '上下文窗口 {label}': 'Context window {label}',
     '无': 'Off', '极致': 'Extreme', '免费': 'Free',
     '对话消息': 'Messages', '倍率': 'Rate', '倍率 {rate}': 'Rate {rate}',
-    '夜间折扣': 'Off-peak', '不到 1 分钟': 'under 1 min',
+    '夜间折扣': 'Off-peak', '折扣中': 'Off-peak', '当前原价': 'Base rate now',
+    '不到 1 分钟': 'under 1 min',
+    '今天': 'Today', '明天': 'Tomorrow', '后天': 'In 2 days',
+    '周一': 'Mon', '周二': 'Tue', '周三': 'Wed', '周四': 'Thu', '周五': 'Fri', '周六': 'Sat', '周日': 'Sun',
     '已用 {used} / {limit}': 'Used {used} / {limit}', '已用 {used}': 'Used {used}',
-    '已按 {pct}% 计价，还有 {time} 结束': 'Billed at {pct}% · ends in {time}',
-    '还有 {time} 结束': 'ends in {time}',
-    '预计 {time}后进入 {pct}% 折扣': '{pct}% off in about {time}',
-    '预计 {time}后进入折扣时段': 'Off-peak starts in about {time}',
+    '已按 {pct}% 计价，{time} 结束': 'Billed at {pct}% · ends {time}',
+    '已按 {pct}% 计价': 'Billed at {pct}%',
+    '折扣中，{time} 结束': 'Off-peak · ends {time}',
+    '预计 {time} 起 {pct}% 折扣': '{pct}% off from {time}',
+    '预计 {time} 起折扣': 'Off-peak from {time}',
     '原价 ×{a}，折扣期按 ×{b} 计价': 'Base ×{a}; billed at ×{b} now',
     '本轮指标': 'This turn', '会话指标': 'Session metrics',
-    '本轮实时指标，展开看会话指标与模型分布': 'Live turn metrics; expand for session metrics and model usage',
+    '共 {n} 轮': '{n} rounds', '调用 {n} 次': '{n} calls',
+    '本轮实时指标，悬浮看会话指标，图钉固定': 'Live turn metrics; hover for session metrics, pin to keep them below',
+    '固定会话指标': 'Pin session metrics', '取消固定': 'Unpin',
     '主题样式': 'Slider styles', '模型选择': 'Model picker', '显示内容': 'Visible modules',
     '打开方式': 'Open on', '悬浮': 'Hover', '点击': 'Click',
     '显示': 'Shown', '隐藏': 'Hidden', '全部隐藏': 'All hidden', '空': 'Empty',
@@ -5101,7 +5106,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       draggingSlider: '',
       lastSliderCommit: null,
       // 上下文明细整块折叠状态，只影响本地显示。
-      legendCollapsed: false,
+      // 上下文明细的折叠状态跨会话、重启保留：它只是查看口径，
+      // 不该每次重开小窗都回到展开。
+      legendCollapsed: (function () {
+        try { return localStorage.getItem('wbs-usage-legend-collapsed') === '1'; } catch (_) { return false; }
+      })(),
       // 模型下拉：菜单挂 body，官方上下文每次渲染刷新；上一模型用来统计使用次数。
       modelMenu: null,
       modelOfficial: null,
@@ -5115,6 +5124,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     var MESSAGE_USAGE_ENABLED_KEY = 'workdaddy.messageUsageEnabled';
     var messageUsageEnabled = true;
     try { messageUsageEnabled = localStorage.getItem(MESSAGE_USAGE_ENABLED_KEY) !== '0'; } catch (_) {}
+    // 会话指标的固定状态：切换会话会重建消息卡，只改 DOM 类会丢；
+    // 记在 localStorage 里，下一次渲染、下一个会话都按上次的选择展开。
+    var MESSAGE_USAGE_PINNED_KEY = 'workdaddy.messageUsagePinned';
+    var messageUsagePinned = false;
+    try { messageUsagePinned = localStorage.getItem(MESSAGE_USAGE_PINNED_KEY) === '1'; } catch (_) {}
+    function setMessageUsagePinned(pinned) {
+      messageUsagePinned = !!pinned;
+      try { localStorage.setItem(MESSAGE_USAGE_PINNED_KEY, messageUsagePinned ? '1' : '0'); } catch (_) {}
+    }
     function setMessageUsageEnabled(enabled) {
       messageUsageEnabled = !!enabled;
       try { localStorage.setItem(MESSAGE_USAGE_ENABLED_KEY, messageUsageEnabled ? '1' : '0'); } catch (_) {}
@@ -5141,6 +5159,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var formatted = usageNumber(value).toFixed(2).replace(/\.00$/, '').replace(/(\.\d)0$/, '$1');
       if (known) return formatted;
       return usageNumber(value) > 0 ? '≥' + formatted : '—';
+    }
+    // 卡片与模型表里的积分永远是「已知」口径：未知值由调用方先判成「—」，
+    // 这里不再重复传 known，也避免每拍都现造一个闭包当格式化器。
+    function usageCreditText(value) {
+      return formatUsageCredit(value, true);
     }
     function formatUsagePercent(value) {
       if (value === null || value === undefined) return '';
@@ -5691,10 +5714,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             if (nextOptions[n] && String(nextOptions[n].id) === nextIdText) { nextOption = nextOptions[n]; break; }
           }
           if (!nextOption) return;
+          // 这个小窗给目标模型记住过的强度优先：用户把某个模型拨到过最高，
+          // 切走再切回来不该又掉回宿主的默认「高」。
+          var savedPref = usageModelPref(nextIdText);
           var nextThinking = !!nextOption.supportsReasoning;
-          if (nextThinking && baseThinking === false && nextOption.canDisableThinking) nextThinking = false;
+          if (savedPref && savedPref.thinking === false && nextOption.canDisableThinking) nextThinking = false;
+          else if (nextThinking && baseThinking === false && nextOption.canDisableThinking) nextThinking = false;
           var nextEfforts = Array.isArray(nextOption.supportedEfforts) ? nextOption.supportedEfforts : [];
-          var nextEffort = baseEffort;
+          var nextEffort = savedPref && savedPref.effort ? savedPref.effort : baseEffort;
           if (nextEfforts.length && nextEfforts.indexOf(nextEffort) < 0) nextEffort = nextEfforts[nextEfforts.length - 1];
           model.onChange({ id: nextIdText, isThinking: nextThinking, reasoningEffort: nextThinking ? nextEffort : baseEffort });
         }
@@ -5986,9 +6013,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var add = usageLiveSessionAdd(state);
       return add ? usageNumber(add.calls) : 0;
     }
-    function buildUsageMetrics(state) {
+    // officialSnapshot 允许传入「同一拍」的官方读数快照：小窗重绘时复用它，
+    // 免得每次重绘都重新沿 fiber 找一遍 provider。不传则现读一次。
+    function buildUsageMetrics(state, officialSnapshot) {
       var last = state && state.lastRecord || null;
-      var official = usageOfficialContext();
+      var official = arguments.length > 1 ? officialSnapshot : usageOfficialContext();
       var used = last ? (usageNumber(last.lastTokens) || usageNumber(last.promptTokens)) : 0;
       var limit = last ? usageLengthValue(last.maxAllowedSize) : 0;
       if (official && official.limit > 0) {
@@ -6569,7 +6598,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (Date.now() - usageNumber(conversationUsage.modelSwitchAt) < 1200) clearUsageSliderDraft('context');
       var selected = usageNumber(official.selectedLength);
       var index = lengths.indexOf(selected);
-      if (index < 0) index = lengths.length - 1;
+      if (index < 0) {
+        // 宿主当前值不在档位表里（换模型或会话重配的空档）：优先显示这个模型
+        // 记住的档位，其次才落到最大档，避免一换模型就跳到最高、看起来像没刷新。
+        var prefIndex = lengths.indexOf(usageModelPrefLength(official && official.modelId));
+        index = prefIndex >= 0 ? prefIndex : lengths.length - 1;
+      }
       var locked = lengths.length <= 1;
       if (locked) index = lengths.length - 1;
       // 拖动或刚提交时以本地草稿为准；宿主回读到同一个值才解除占位。
@@ -6621,6 +6655,24 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var stops = plan.stops;
       var locked = plan.locked;
       var index = locked ? stops.length - 1 : usageThinkIndex(official, stops);
+      // 宿主没明确回报当前强度（换模型空档、没带 effort）时，优先显示这个模型
+      // 记住的档位；宿主明确回报的档位仍以宿主为准，避免两边数字打架。
+      if (!locked && official) {
+        var hostKnown = false;
+        if (official.isThinking) {
+          for (var hk = 0; hk < stops.length; hk++) {
+            if (official.effort && stops[hk].value === official.effort) { hostKnown = true; break; }
+          }
+        } else {
+          for (var ho = 0; ho < stops.length; ho++) {
+            if (stops[ho].value === 'off') { hostKnown = true; break; }
+          }
+        }
+        if (!hostKnown) {
+          var prefStop = usageModelPrefThinkIndex(official.modelId, stops);
+          if (prefStop >= 0) index = prefStop;
+        }
+      }
       // 思考强度同样用本地草稿顶住宿主回包，快速拖动时不再回跳。
       var draft = usageSliderDraft('thinking');
       var draftActive = draft && usageSliderDraftActive('thinking', draft);
@@ -6674,6 +6726,81 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     function writeUsageModelState(state) {
       try { localStorage.setItem(USAGE_MODEL_STATE_KEY, JSON.stringify(state)); } catch (_) {}
     }
+    // ── 按模型记住上下文窗口与思考强度 ──
+    // 宿主的窗口与强度是会话级偏好：新建会话、切回旧会话都会回到默认
+    // （思考强度默认「高」）。用户每次都得重拨一遍。这里按模型 id 落盘
+    // 最后一次拨到的档位，切模型/进任何会话时由 usageModelPrefAlign 自动写回。
+    // 结构：{ models: { [modelId]: { contextLength, effort, thinking } } }
+    var USAGE_MODEL_PREFS_KEY = 'wbs-usage-model-prefs-v1';
+    function readUsageModelPrefs() {
+      var state = { models: {} };
+      var raw = null;
+      try { raw = JSON.parse(localStorage.getItem(USAGE_MODEL_PREFS_KEY) || 'null'); } catch (_) { raw = null; }
+      var models = raw && typeof raw === 'object' && raw.models && typeof raw.models === 'object' ? raw.models : null;
+      if (!models) return state;
+      for (var id in models) {
+        if (!Object.prototype.hasOwnProperty.call(models, id)) continue;
+        var entry = models[id];
+        if (!entry || typeof entry !== 'object') continue;
+        var clean = {};
+        var length = usageNumber(entry.contextLength);
+        if (length > 0) clean.contextLength = length;
+        var effort = String(entry.effort == null ? '' : entry.effort);
+        if (effort) clean.effort = effort;
+        if (typeof entry.thinking === 'boolean') clean.thinking = entry.thinking;
+        if (Object.keys(clean).length) state.models[id] = clean;
+      }
+      return state;
+    }
+    function writeUsageModelPrefs(state) {
+      try { localStorage.setItem(USAGE_MODEL_PREFS_KEY, JSON.stringify(state)); } catch (_) {}
+    }
+    function usageModelPref(modelId) {
+      var id = String(modelId == null ? '' : modelId);
+      if (!id) return null;
+      var state = readUsageModelPrefs();
+      return state.models[id] || null;
+    }
+    // patch 里显式给空串/0 表示清掉该字段，undefined 表示保持原值。
+    function rememberUsageModelPref(modelId, patch) {
+      var id = String(modelId == null ? '' : modelId);
+      if (!id || !patch) return null;
+      var state = readUsageModelPrefs();
+      var entry = state.models[id] || {};
+      if (patch.contextLength !== undefined) {
+        var length = usageNumber(patch.contextLength);
+        if (length > 0) entry.contextLength = length; else delete entry.contextLength;
+      }
+      if (patch.effort !== undefined) {
+        var effort = String(patch.effort == null ? '' : patch.effort);
+        if (effort) entry.effort = effort; else delete entry.effort;
+      }
+      if (patch.thinking !== undefined) entry.thinking = !!patch.thinking;
+      if (Object.keys(entry).length) state.models[id] = entry; else delete state.models[id];
+      writeUsageModelPrefs(state);
+      return entry;
+    }
+    // 显示层只认「这个模型支持的档位」：宿主换了一版档位表后，旧值不能硬塞。
+    function usageModelPrefLength(modelId) {
+      var pref = usageModelPref(modelId);
+      return pref ? usageNumber(pref.contextLength) : 0;
+    }
+    function usageModelPrefThinkIndex(modelId, stops) {
+      var pref = usageModelPref(modelId);
+      if (!pref || !Array.isArray(stops)) return -1;
+      if (pref.thinking === false) {
+        for (var off = 0; off < stops.length; off++) {
+          if (stops[off].value === 'off') return off;
+        }
+        return -1;
+      }
+      var effort = String(pref.effort || '');
+      if (!effort) return -1;
+      for (var i = 0; i < stops.length; i++) {
+        if (stops[i].value === effort) return i;
+      }
+      return -1;
+    }
     // 可见列表 = 官方选项去掉用户删除的；按使用次数降序，同次数保持官方顺序。
     // 同一个 id 只出现一次（多 provider 会把同一模型报两遍，重复项看着就像列表错了）。
     function usageModelChoices(options) {
@@ -6715,8 +6842,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (options[i] && String(options[i].id) === String(nextId)) { nextOption = options[i]; break; }
       }
       var supportsThinking = !!(nextOption && nextOption.supportsReasoning);
+      // 走同一条按模型记住的偏好：换模型时把目标模型上次的强度带上去。
+      var savedPref = usageModelPref(nextId);
       var isThinking = supportsThinking ? selected.isThinking !== false : false;
-      var effort = String(selected.reasoningEffort || '');
+      if (savedPref && savedPref.thinking === false && nextOption && nextOption.canDisableThinking) isThinking = false;
+      var effort = String((savedPref && savedPref.effort) || selected.reasoningEffort || '');
+      var efforts = nextOption && Array.isArray(nextOption.supportedEfforts) ? nextOption.supportedEfforts : [];
+      if (efforts.length && efforts.indexOf(effort) < 0) effort = '';
       if (!supportsThinking) effort = '';
       model.onChange({ id: String(nextId), isThinking: isThinking, reasoningEffort: effort });
       return true;
@@ -6973,7 +7105,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     function renderUsageOverlaySections(state) {
       var popover = conversationUsage.popover;
       if (!popover || popover.hidden) return;
-      var metrics = conversationUsage.metrics || buildUsageMetrics(state);
+      // 官方读数是最容易变的一层：进新会话、宿主换模型、切上下文窗口都会换一份。
+      // 快照换了就重建指标，不能沿用上一拍缓存的 metrics——那正是
+      // 「进了新会话，非得点一下模型小窗才更新」的根因。
+      var officialNow = usageOfficialContextCached();
+      var metrics = conversationUsage.metrics;
+      if (!metrics || conversationUsage.metricsDirty || metrics.official !== officialNow) {
+        metrics = buildUsageMetrics(state, officialNow);
+        conversationUsage.metricsDirty = false;
+      }
       conversationUsage.metrics = metrics;
       updateUsageLiveText();
       renderUsageContextHero(state, metrics);
@@ -6993,6 +7133,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
       applyUsageOverlayBudget(state);
       keepUsagePopoverInView();
+      // 小窗开着时同样按折扣边界安排一次重画，时段翻面不用等下一次交互。
+      armUsageDiscountRefresh(state);
     }
     // 高度预算：先收图例，再收模型明细并换成一行汇总，最后收缓存条；
     // 任何视口下浮层内部都不出现纵向滚动条。
@@ -7070,10 +7212,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       copy: '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
       check: '<path d="M20 6 9 17l-5-5"/>',
       x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
-      'grip-vertical': '<circle cx="9" cy="12" r="1"/><circle cx="9" cy="5" r="1"/><circle cx="9" cy="19" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="15" cy="5" r="1"/><circle cx="15" cy="19" r="1"/>',
       sparkles: '<path d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z"/><path d="M20 2v4"/><path d="M22 4h-4"/><circle cx="4" cy="20" r="2"/>',
       plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',
-      'eye-off': '<path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/>',
       'trash-2': '<path d="M10 11v6"/><path d="M14 11v6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>',
     };
     function usageIcon(name, className) {
@@ -7511,9 +7651,19 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           conversationUsage.interacting = false;
         }
         conversationUsage.interactionKind = '';
-        // 样式面板挂在 body 上、层级比小窗高：拖动开始时先收起它，
-        // 免得下一拍重新定位时又盖到标题栏上抢走按下。
-        hideUsageSliderConfig();
+        // 样式面板跟着小窗走：拖动时不再收起它，只按新位置重新贴边。
+        // 面板定位算法保证面板与小窗矩形永不相交，所以跟手重排不会抢走
+        // 标题栏的按下；以前这里直接 hide，用户一拖小窗面板就没了。
+        var stylePanel = conversationUsage.sliderConfig;
+        var stylePanelAt = 0;
+        var syncStylePanel = function (force) {
+          if (!stylePanel || stylePanel.hidden) return;
+          var now = Date.now();
+          if (!force && now - stylePanelAt < 80) return;
+          stylePanelAt = now;
+          positionUsageSliderConfig();
+        };
+        syncStylePanel(true);
         // 起点取布局坐标（computed left/top 不受动画或主题 transform 影响），
         // rect 只做兜底；这样动画还没结束就抓取也不会先跳一下。
         popover.classList.add('is-dragging');
@@ -7551,6 +7701,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           conversationUsage.dragTop = box.top;
           popover.style.left = box.left + 'px';
           popover.style.top = box.top + 'px';
+          syncStylePanel(false);
           if (ev.cancelable) ev.preventDefault();
         };
         var cleanup = function (persist) {
@@ -7571,11 +7722,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           conversationUsage.interacting = false;
           // 拖到窗口外松手收不到 mouseleave；未钉住时补一次收起检查，避免小窗永久悬浮。
           if (!conversationUsage.pinned) scheduleHideUsageDetail();
-          if (!persist) return;
+          if (!persist) { syncStylePanel(true); return; }
           // 松手即落盘：记下当前像素与当前视口尺寸，之后视口变化按比例换算。
           conversationUsage.userPlaced = true;
           saveUsagePopoverPos(conversationUsage.dragLeft, conversationUsage.dragTop);
           positionUsagePopover();
+          syncStylePanel(true);
         };
         var up = function () { cleanup(moved); };
         var cancel = function () { cleanup(moved); };
@@ -7594,11 +7746,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         positionUsagePopover();
       });
     }
-    // 钉住后左边缘出现调宽手柄：右边缘固定，往左拖变宽，松手落盘。
+    // 左边缘调宽手柄：只要浮层打开就能用，钉住只负责常显，不再限制调宽。
+    // 新建会话没有内容时浮层默认悬浮打开（未钉住），以前手柄被钉住状态挡住，
+    // 用户会以为小窗宽度不可调；现在打开即有手柄，钉住只影响是否常驻。
     function wireUsagePopoverResize(popover, handle) {
       listen(handle, 'pointerdown', function (event) {
-        if (!conversationUsage.pinned) return;
         if (event.button !== undefined && event.button !== 0) return;
+        // 开始调宽就说明用户要留住这块窗口：顺手钉住，松手后不会因为
+        // 未钉住被悬浮收起逻辑关掉，调宽结果也就能马上看到。
+        if (!conversationUsage.pinned) pinUsageDetail();
         if (conversationUsage.resizeCleanup) {
           var stale = conversationUsage.resizeCleanup;
           conversationUsage.resizeCleanup = null;
@@ -7679,6 +7835,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           saveUsagePopoverPos(conversationUsage.dragLeft, conversationUsage.dragTop);
           // 用最终 left/top 重新定位，避免松手跳回调宽前的位置。
           positionUsagePopover();
+          // 样式面板同样按新矩形贴边，不会留在调宽前的位置压住小窗。
+          if (conversationUsage.sliderConfig && !conversationUsage.sliderConfig.hidden) positionUsageSliderConfig();
         };
         var up = function () { cleanup(moved); };
         var cancel = function () { cleanup(moved); };
@@ -7884,14 +8042,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         star: '#d1fae5',
       },
       {
-        key: 'gemini', name: 'Gemini', tag: '靛蓝',
-        accent: '#6366f1', accentDark: '#818cf8',
-        fill: 'linear-gradient(90deg,#312e81 0%,#4f46e5 34%,#6366f1 68%,#a5b4fc 100%)',
-        fillLight: 'linear-gradient(90deg,#312e81 0%,#4f46e5 38%,#6366f1 74%,#6366f1 100%)',
-        energy: 'linear-gradient(90deg,#251f66 0%,#4338ca 34%,#5b57e8 72%,#a5b4fc 100%)',
-        energyLight: 'linear-gradient(90deg,#251f66 0%,#4338ca 38%,#5b57e8 74%,#6366f1 100%)',
-        rail: 'linear-gradient(90deg,#312e81,#6366f1 52%,#a5b4fc)',
-        star: '#e0e7ff',
+        key: 'gemini', name: 'Gemini', tag: '紫色',
+        accent: '#8b5cf6', accentDark: '#a78bfa',
+        fill: 'linear-gradient(90deg,#4c1d95 0%,#6d28d9 34%,#8b5cf6 68%,#c4b5fd 100%)',
+        fillLight: 'linear-gradient(90deg,#4c1d95 0%,#6d28d9 38%,#8b5cf6 74%,#8b5cf6 100%)',
+        energy: 'linear-gradient(90deg,#3b0764 0%,#5b21b6 34%,#7c3aed 72%,#c4b5fd 100%)',
+        energyLight: 'linear-gradient(90deg,#3b0764 0%,#5b21b6 38%,#7c3aed 74%,#8b5cf6 100%)',
+        rail: 'linear-gradient(90deg,#4c1d95,#8b5cf6 52%,#c4b5fd)',
+        star: '#ede9fe',
       },
       {
         key: 'claude', name: 'Claude', tag: '暖陶',
@@ -7943,7 +8101,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '" data-usage-slider-style-opt="' + theme.key + '" aria-pressed="' + (active ? 'true' : 'false') +
         '" style="--wbs-usage-accent:' + theme.accent + ';--wbs-ui-accent:' + theme.accent + '">' +
         '<span class="wbs-usage-slider-item-head"><span class="wbs-usage-slider-item-name">' + theme.name +
-        '</span><span class="wbs-usage-slider-item-tag">' + theme.tag + '</span><i class="wbs-usage-slider-item-check">' + usageIcon('check') + '</i></span>' +
+        '</span><i class="wbs-usage-slider-item-check">' + usageIcon('check') + '</i></span>' +
         '<span class="wbs-usage-slider-item-slider wbs-session-usage-slider is-preview" data-usage-slider-style="' + theme.key + '" aria-hidden="true" style="--wbs-slider-color:' + theme.accent + ';--wbs-usage-accent:' + theme.accent + ';--wbs-slider-fill:' + previewThemeFill + ';--wbs-slider-star:' + theme.star + ';--wbs-preview-star:' + theme.star + ';--wbs-slider-energy:1">' +
         '<span class="wbs-session-usage-slider-track wbs-usage-slider-item-capsule">' +
         '<i class="wbs-session-usage-slider-fill wbs-usage-slider-item-fill" style="width:' + previewFill + '"></i>' +
@@ -7957,23 +8115,19 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (!panel || panel.hidden) return;
       var kind = panel.getAttribute('data-kind') || 'context';
       var current = wbsUsagePref('sliderStyle');
-      var hidden = wbsUsagePlacement(kind === 'context' ? 'contextSlider' : 'thinkingSlider') === 'off';
+      // 面板只负责挑样式：滑条本身的显示与隐藏归设置里的「显示内容」，
+      // 这里不再放隐藏项，同一件事只留一个入口。
       // 内容没变就跳过重建，轮询不会把面板推倒重来。
-      var sig = kind + '|' + current + '|' + (hidden ? 1 : 0);
+      var sig = kind + '|' + current;
       if (panel.getAttribute('data-sig') === sig) return;
       panel.setAttribute('data-sig', sig);
       var html = '<div class="wbs-usage-slider-config-head"><span class="wbs-usage-slider-config-title">' + usageIcon('sparkles') + '主题样式</span>' +
         '<button type="button" class="wbs-usage-slider-config-close" data-usage-slider-config-close="1" aria-label="关闭">' + usageIcon('x') + '</button></div>' +
         '<div class="wbs-usage-slider-config-list">';
       for (var i = 0; i < USAGE_SLIDER_THEMES.length; i++) {
-        html += usageSliderItemHtml(USAGE_SLIDER_THEMES[i], current === USAGE_SLIDER_THEMES[i].key && !hidden);
+        html += usageSliderItemHtml(USAGE_SLIDER_THEMES[i], current === USAGE_SLIDER_THEMES[i].key);
       }
-      html += '<button type="button" class="wbs-usage-slider-config-item is-hidden' + (hidden ? ' is-active' : '') +
-        '" data-usage-slider-hide="1" aria-pressed="' + (hidden ? 'true' : 'false') +
-        '" title="' + (hidden ? '再点一次把滑条放回小窗' : '从「' + (kind === 'thinking' ? '思考强度' : '上下文窗口') + '」隐藏这条滑条') + '">' +
-        '<span class="wbs-usage-slider-item-head"><span class="wbs-usage-slider-item-name">' + (hidden ? '已隐藏' : '隐藏') + '</span>' +
-        '<i class="wbs-usage-slider-item-check">' + usageIcon('eye-off') + '</i></span>' +
-        '<span class="wbs-usage-slider-item-capsule is-off"><i class="wbs-usage-slider-item-fill"></i><i class="wbs-usage-slider-item-knob"></i></span></button></div>';
+      html += '</div>';
       panel.innerHTML = html;
       positionUsageSliderConfig();
     }
@@ -8131,6 +8285,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         scheduleStylePanelIdle(Math.min(untilIdle, untilLeave));
         return;
       }
+      // 设置模式里还在小窗上操作：拖模块排序、拖瓦片、拖小窗期间指针本来
+      // 就不在面板上，不能按「已离开面板」把面板收走。等操作结束、指针也
+      // 真正离开小窗之后，再按原规则收尾。
+      if (conversationUsage.configuring &&
+          (conversationUsage.interacting ||
+            (popover && typeof popover.matches === 'function' && popover.matches(':hover')))) {
+        scheduleStylePanelIdle(STYLE_PANEL_IDLE_MS);
+        return;
+      }
       hideUsageSliderConfig();
       if (decision === 'hide-panel-and-window') {
         // 收窗但保留钉住选择：这是程序化收起，不是用户点关闭。
@@ -8153,22 +8316,20 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       conversationUsage.stylePanelTouchedAt = Date.now();
       scheduleStylePanelIdle(STYLE_PANEL_IDLE_MS);
     }
-    // 设置按钮是「主题样式」的正式入口，打开时得挑一条滑条当默认作用对象。
-    // 规则：记住上一次在改哪条（取消隐藏时最容易踩的坑就是面板悄悄换了对象），
-    // 没有记忆时优先挑被隐藏的那条——设置面板最常见的诉求就是把它放回来。
+    // 设置按钮是「主题样式」的正式入口，打开时得挑一条滑条当默认作用对象：
+    // 优先当前看得见的那条；两条都被隐藏时退回上下文（在设置里把滑条放回来，
+    // 或在这里选一套样式，都会让它重新回到小窗）。
     function usageSliderConfigDefaultKind() {
-      var remembered = conversationUsage.sliderConfigKind;
-      if (remembered === 'context' || remembered === 'thinking') return remembered;
-      var ctxOff = wbsUsagePlacement('contextSlider') === 'off';
-      var thinkOff = wbsUsagePlacement('thinkingSlider') === 'off';
-      if (ctxOff !== thinkOff) return ctxOff ? 'context' : 'thinking';
+      // 面板只管挑样式，隐藏归设置里的「显示内容」：默认作用对象优先挑还看得见
+      // 的那条，两条都隐藏时退回上下文，不再去猜「用户想不想取消隐藏」。
+      if (wbsUsagePlacement('contextSlider') !== 'off') return 'context';
+      if (wbsUsagePlacement('thinkingSlider') !== 'off') return 'thinking';
       return 'context';
     }
     function openUsageSliderConfig(kind) {
       var panel = conversationUsage.sliderConfig;
       if (!panel) return;
       var nextKind = kind || usageSliderConfigDefaultKind();
-      conversationUsage.sliderConfigKind = nextKind;
       panel.setAttribute('data-kind', nextKind);
       panel.hidden = false;
       panel.removeAttribute('data-sig');
@@ -8285,10 +8446,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       listen(document, 'pointerdown', function (event) {
         if (sliderConfig.hidden) return;
         if (sliderConfig.contains(event.target)) return;
-        // 设置模式下点小窗里的滑条是「换一条看样式」，交给 click 分支去切 kind：
-        // 按下这一拍先收起再重开会闪一下，还白清一次倒计时。
-        if (conversationUsage.configuring && event.target && event.target.closest &&
-            event.target.closest('.wbs-session-usage-controls')) return;
+        // 设置模式下，小窗里的任何操作都算「还在挑」：拖模块排序、拖瓦片、
+        // 拖小窗、点滑条切作用对象，都不能在按下的这一拍把面板收掉。
+        // 「拖动导致主题样式消失」的直接原因就是这里只豁免了滑条区。
+        if (conversationUsage.configuring && usageSettingsContains(event.target)) return;
         hideUsageSliderConfig();
       }, true);
       listen(document, 'keydown', function (event) {
@@ -8314,21 +8475,23 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           syncUsageSliderConfig();
           return;
         }
-        if (event.target.closest('[data-usage-slider-hide]')) {
-          // 隐藏项是开关：已经隐藏时再点一次就是取消隐藏，把这条滑条放回
-          // 小窗并补上当前样式。以前只写 off，用户没有任何手段改回来。
-          var hidden = wbsUsagePlacement(kind) === 'off';
-          stylePanelMarkAt = Date.now();
-          touchStylePanel();
-          setWbsUsagePlacement(kind, hidden ? 'pop' : 'off');
-          if (hidden) applyUsageSliderStyle();
-          applyUsageLayout();
-          // 立刻重绘面板，别等下一拍轮询：「隐藏」的激活态要跟着落点一起变，
-          // 否则面板显示的还是上一次的选中项，用户会以为没生效。
-          syncUsageSliderConfig();
-        }
       });
       var stats = popover.querySelector('.wbs-session-usage-stats');
+      // 拖动幽灵是 body 下的独立节点，继承不到浮层根节点的主题变量；
+      // 不补这一份，拖动预览里的胶囊会退回无色默认样式，看起来像
+      // 「一拖主题样式就丢了」。只在拖动开始时读一次计算值。
+      var USAGE_DRAG_THEME_VARS = ['--wbs-slider-color', '--wbs-slider-fill', '--wbs-slider-energy-bg',
+        '--wbs-slider-star', '--wbs-usage-accent', '--wbs-usage-accent-soft',
+        '--wbs-usage-theme-rail', '--wbs-usage-theme-glow', '--wbs-usage-theme-glow-soft',
+        '--wbs-usage-theme-tint', '--wbs-usage-theme-tint-soft'];
+      function applyUsageDragTheme(node) {
+        if (!node || !node.style || !popover) return;
+        var computed = window.getComputedStyle(popover);
+        for (var i = 0; i < USAGE_DRAG_THEME_VARS.length; i++) {
+          var value = computed.getPropertyValue(USAGE_DRAG_THEME_VARS[i]);
+          if (value) node.style.setProperty(USAGE_DRAG_THEME_VARS[i], value);
+        }
+      }
       // 拖拽统一用 fixed 幽灵节点跟手，真实布局只在松手时重排，避免抽搐。
       function usageDragGhost(node, event) {
         var rect = node.getBoundingClientRect();
@@ -8341,6 +8504,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var computed = window.getComputedStyle(node);
         if (computed.backgroundColor && computed.backgroundColor !== 'rgba(0, 0, 0, 0)') ghost.style.background = computed.backgroundColor;
         ghost.style.color = computed.color;
+        applyUsageDragTheme(ghost);
         document.body.appendChild(ghost);
         return {
           offsetX: event.clientX - rect.left,
@@ -8362,6 +8526,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var startX = event.clientX;
         var startY = event.clientY;
         var dragging = false;
+        var cancelled = false;
         var drag = null;
         var targetKey = null;
         var beforeTarget = false;
@@ -8374,6 +8539,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           if (!dragging) {
             if (Math.abs(ev.clientX - startX) < 6 && Math.abs(ev.clientY - startY) < 6) return;
             dragging = true;
+            // 拖动期间冻结布局重排：轮询刷新不能把正在拖的瓦片重新挂一遍。
+            conversationUsage.interacting = true;
             tile.classList.add('is-drag-source');
             drag = usageDragGhost(tile, ev);
           }
@@ -8396,10 +8563,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var up = function () {
           document.removeEventListener('pointermove', move);
           document.removeEventListener('pointerup', up);
+          document.removeEventListener('pointercancel', cancel);
+          conversationUsage.interacting = false;
           if (drag) drag.remove();
           tile.classList.remove('is-drag-source');
           clearTargets();
           if (!dragging) {
+            if (cancelled) { applyUsageLayout(); return; }
             var key = tile.getAttribute('data-usage-tile');
             setWbsUsagePlacement(key, wbsUsagePlacement(key) === 'off' ? 'pop' : 'off');
             applyUsageLayout();
@@ -8419,22 +8589,26 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           writeUsageOrder(USAGE_TILE_ORDER_KEY, order);
           applyUsageLayout();
         };
+        var cancel = function () { cancelled = true; up(); };
         document.addEventListener('pointermove', move);
         document.addEventListener('pointerup', up);
+        document.addEventListener('pointercancel', cancel);
         if (event.cancelable) event.preventDefault();
       });
-      // 模块抓手：整组拖动换位，瓦片列表作为整体一起移动。
+      // 模块整组拖动换位，瓦片列表作为整体一起移动：抓手已去掉，
+      // 设置模式下按下模块任意位置即可开始拖拽。
       listen(popover, 'pointerdown', function (event) {
         if (!conversationUsage.configuring) return;
-        var grip = event.target.closest('.wbs-usage-module-grip');
-        if (!grip) return;
-        var module = grip.closest('[data-usage-module]');
+        // 真正可点的控件不抢拖拽：保留按钮/输入框原本的点击行为，其余区域都算抓手。
+        if (event.target.closest && event.target.closest('button,input,select,textarea,[role="button"]')) return;
+        var module = event.target.closest('[data-usage-module]');
         if (!module) return;
         var name = module.getAttribute('data-usage-module');
         var group = usageModuleNodes(name);
         if (!group.length) return;
         var startY = event.clientY;
         var dragging = false;
+        var cancelled = false;
         var wrapper = null;
         var offsetY = 0;
         var offsetX = 14;
@@ -8448,6 +8622,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           if (!dragging) {
             if (Math.abs(ev.clientY - startY) < 6) return;
             dragging = true;
+            // 拖动期间冻结布局重排与面板收尾：轮询刷新不能把模块重新挂一遍，
+            // 样式面板也不能因为指针不在面板上就把用户刚挑的样式收走。
+            conversationUsage.interacting = true;
             group.forEach(function (node) { node.classList.add('is-drag-source'); });
             var firstRect = group[0].getBoundingClientRect();
             var lastRect = group[group.length - 1].getBoundingClientRect();
@@ -8458,6 +8635,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             wrapper.style.top = firstRect.top + 'px';
             wrapper.style.width = firstRect.width + 'px';
             wrapper.style.height = (lastRect.bottom - firstRect.top) + 'px';
+            applyUsageDragTheme(wrapper);
             document.body.appendChild(wrapper);
             offsetY = ev.clientY - firstRect.top;
           }
@@ -8482,10 +8660,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var up = function () {
           document.removeEventListener('pointermove', move);
           document.removeEventListener('pointerup', up);
+          document.removeEventListener('pointercancel', cancel);
+          conversationUsage.interacting = false;
           group.forEach(function (node) { node.classList.remove('is-drag-source'); });
           clearTargets();
           if (wrapper && wrapper.parentNode) wrapper.parentNode.removeChild(wrapper);
-          if (dragging && targetName) {
+          if (!cancelled && dragging && targetName) {
             var order = currentUsageModuleOrder();
             var from = order.indexOf(name);
             var to = order.indexOf(targetName);
@@ -8497,8 +8677,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           }
           applyUsageLayout();
         };
+        var cancel = function () { cancelled = true; up(); };
         document.addEventListener('pointermove', move);
         document.addEventListener('pointerup', up);
+        document.addEventListener('pointercancel', cancel);
         if (event.cancelable) event.preventDefault();
       });
     }
@@ -8571,8 +8753,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (conversationUsage.launcherUnit) conversationUsage.launcherUnit.setAttribute('aria-expanded', 'true');
         // 持久化的钉住状态在每次打开时恢复。
         applyUsagePinState(conversationUsage.pinned);
+        // 打开就现读，不等下一拍心跳：进新会话后官方读数可能刚挂上，
+        // 两秒缓存里还是上一会话的旧快照（甚至空态），先画一遍就会停在那里，
+        // 非要点一下模型才更新。这里统一作废缓存、重取消息、整窗重画一次。
+        conversationUsage.officialCacheAt = 0;
+        conversationUsage.metricsDirty = true;
+        refreshUsageMessagesFromStore();
         positionUsagePopover();
-        renderUsageOverlaySections(conversationUsage.state);
+        renderConversationUsage(conversationUsage.state);
         startUsageTicker();
         return;
       }
@@ -8616,7 +8804,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       // 不在这里停表：还在生成时浮层里的计时必须继续走，
       // 计时器自己会在 live 消失且浮层关闭后退出。
     }
-    // 图钉状态同时落在浮层与入口上：钉住后常显、禁止拖动，左边缘可调宽。
+    // 图钉状态同时落在浮层与入口上：钉住只表示常显，拖动与调宽都不受影响。
     function applyUsagePinState(pinned) {
       var popover = conversationUsage.popover;
       var launcher = conversationUsage.launcher;
@@ -8645,7 +8833,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       try { localStorage.setItem('wbs-usage-pinned', '1'); } catch (_) {}
       launcher.setAttribute('aria-expanded', 'true');
       applyUsagePinState(true);
-      setUsageDetailOpen(true);
+      // 已经打开且没在收起过程中时不再跑一遍开窗流程：那里的现读、重排位置与整窗
+      // 重画都是给「从关闭到打开」准备的，调宽又是按住不放的手势，重画一次会让
+      // 指针下的小窗跳一下，还白做一次全量渲染。
+      var detail = conversationUsage.popover;
+      if (!detail || detail.hidden || detail.classList.contains('is-closing') || conversationUsage.closeTimer) {
+        setUsageDetailOpen(true);
+      }
     }
     function unpinUsageDetail() {
       conversationUsage.pinned = false;
@@ -8887,7 +9081,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var popover = conversationUsage.popover;
       var launcher = conversationUsage.launcher;
       if (!popover || !launcher) return;
-      var metrics = buildUsageMetrics(state);
+      // 官方读数走 2 秒缓存的那一份：与小窗重绘、签名比对是同一个快照，
+      // 三处口径一致，也不会每拍都沿 fiber 重找 provider。
+      var metrics = buildUsageMetrics(state, usageOfficialContextCached());
       conversationUsage.metrics = metrics;
       // 生成中在图标右上角点一颗脉冲点，收起状态也能看出正在跑。
       launcher.classList.toggle('is-live', !!metrics.live);
@@ -8909,6 +9105,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         removeUsageMessageCards();
         return;
       }
+      // 按模型把记住的窗口与强度写回宿主：放在分区渲染之前，滑条这一拍
+      // 就能按草稿显示用户记住的档位，不用等宿主回包。
+      usageModelPrefAlign(metrics.official);
       if (!popover.hidden) renderUsageOverlaySections(state);
       // 进行中提示在图标与浮层各有一处，浮层收起时也要刷新（否则只有展开才走计时）。
       ensureUsageLauncherLiveState();
@@ -8977,11 +9176,23 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       // 也不把上一轮的速度当成本轮（那会让「本轮指标」在开头几秒说假话）。
       if (speed === null && last && metrics && !turn.streaming) speed = metrics.lastTps;
       line.appendChild(usageMessageStat('Token', formatUsageTokens(turn.tokens), prefix + '-token'));
-      line.appendChild(usageMessageStat('积分', turn.creditKnown ? formatUsageCredit(turn.credit, true) : '—', prefix + '-credit'));
+      line.appendChild(usageMessageStat('积分', turn.creditKnown ? usageCreditText(turn.credit) : '—', prefix + '-credit'));
       line.appendChild(usageMessageStat('速度', speed !== null ? formatUsageSpeed(speed) : '—', prefix + '-speed'));
       var duration = usageMessageDuration(turn);
       line.appendChild(usageMessageStat('耗时', duration > 0 ? formatUsageDuration(duration) : '—', prefix + '-duration'));
       return line;
+    }
+    // 会话轮数从指标行搬进小节标题：数字行只保留四项可横向比较的读数，
+    // 两排指标列列对齐，右边不再空出一格。轮数本身就是「几次」，写成 3 轮。
+    function usageSessionRoundsText(count) {
+      var n = Math.round(Number(count) || 0);
+      return n > 0 ? wbsTranslateString('共 ' + n + ' 轮', WBS_LANGUAGE) : '';
+    }
+    // 单个模型的调用轮数挂在模型名下方一行：它回答「这个模型用了几次」，
+    // 和右侧的倍率不是一回事，不再单独占一列，也不再写 ×N 混进倍率列。
+    function usageModelCallsText(count) {
+      var n = Math.round(Number(count) || 0);
+      return n > 0 ? wbsTranslateString('调用 ' + n + ' 次', WBS_LANGUAGE) : '';
     }
     function usageMessageModels(state) {
       var models = state && state.models || [];
@@ -9163,15 +9374,54 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
       return null;
     }
-    function usageCountdownText(ms) {
-      var total = Math.max(0, Math.round(ms / 1000));
-      if (total < 60) return '不到 1 分钟';
-      var minutes = Math.round(total / 60);
-      if (minutes < 60) return minutes + ' 分钟';
-      var hours = Math.floor(minutes / 60);
-      var rest = minutes % 60;
-      if (hours < 24) return rest ? (hours + ' 小时 ' + rest + ' 分') : (hours + ' 小时');
-      return Math.round(hours / 24) + ' 天';
+    // 折扣的起止时刻一律写钟点（今天 12:00 / 明天 08:00 / 周一 09:00）。
+    // 以前写成「还有 23 小时 59 分」是拿倒计时当答案：窗口一长，倒计时既算不准
+    // 也没法核对，而钟点随时能对着表看，还顺带说清「进入 / 结束」到底是哪一刻。
+    function usageClockText(ms, now) {
+      var at = new Date(ms);
+      var base = new Date(usageNumber(now) || Date.now());
+      var pad = function (n) { return (n < 10 ? '0' : '') + n; };
+      var clock = pad(at.getHours()) + ':' + pad(at.getMinutes());
+      var dayStart = new Date(base.getFullYear(), base.getMonth(), base.getDate()).getTime();
+      var targetStart = new Date(at.getFullYear(), at.getMonth(), at.getDate()).getTime();
+      var days = Math.round((targetStart - dayStart) / 86400000);
+      // 英文界面直接吐英文：这个片段会被塞进整句模板当占位内容，翻译器的
+      // 「前置 key 吃掉后随空格」规则会把「今天 12:00」拼成「Today12:00」。
+      var en = typeof WBS_LANGUAGE === 'string' && WBS_LANGUAGE === 'en';
+      if (en) {
+        if (days <= 0) return 'Today ' + clock;
+        if (days === 1) return 'Tomorrow ' + clock;
+        if (days === 2) return 'In 2 days ' + clock;
+        return ['Sun ', 'Mon ', 'Tue ', 'Wed ', 'Thu ', 'Fri ', 'Sat '][at.getDay()] + clock;
+      }
+      if (days <= 0) return '今天 ' + clock;
+      if (days === 1) return '明天 ' + clock;
+      if (days === 2) return '后天 ' + clock;
+      return '周' + '日一二三四五六'.charAt(at.getDay()) + ' ' + clock;
+    }
+    // 折扣窗口是「按天重复」的时段规则，下一处翻转点最多隔 8 天（周五夜到周一早
+    // 就是 59 小时）。旧实现只往前探 25 小时，探不到就编一个「现在 + 24 小时」，
+    // 于是整个周末的卡片都写着「还有 23 小时 59 分」且一分钟都不减。
+    // 先按 5 分钟粒度粗探，命中区间后再逐分钟收敛到确切那一分钟。
+    var WBS_DISCOUNT_PROBE_STEP_MIN = 5;
+    var WBS_DISCOUNT_PROBE_LIMIT_MIN = 8 * 24 * 60;
+    function usageDiscountFlip(rule, date) {
+      // 从当前这一分钟的开头起算：窗口规则只认整分，带着秒去探会让返回的翻转点
+      // 也不在整分上（08:59:50 探出 09:00:50），到点重画要晚最多 59 秒，
+      // 界面上写着 09:00 实际 09:00:50 才翻面。
+      var base = Math.floor(date.getTime() / 60000) * 60000;
+      var current = rule.window(new Date(base)).active;
+      var stepMin = WBS_DISCOUNT_PROBE_STEP_MIN;
+      for (var step = stepMin; step <= WBS_DISCOUNT_PROBE_LIMIT_MIN; step += stepMin) {
+        if (rule.window(new Date(base + step * 60000)).active === current) continue;
+        for (var fine = step - stepMin + 1; fine <= step; fine++) {
+          var at = new Date(base + fine * 60000);
+          if (rule.window(at).active !== current) return at.getTime();
+        }
+        return base + step * 60000;
+      }
+      // 8 天都不翻转：这条规则看不住边界，宁可不给时刻，也不编一个假倒计时。
+      return 0;
     }
     // 折扣态：active 表示此刻在折扣窗口里，until 是「下一次状态翻转」的时刻。
     // 进了折扣期按 ratio 折算倍率，退出就恢复原价——所以倍率必须跟着窗口算，
@@ -9181,7 +9431,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (!rule) return null;
       var at = usageNumber(now) || Date.now();
       // 按分钟缓存：同一分钟内折扣窗口与翻转时刻不会变，空闲轮询不必
-      // 每次都做最多 1500 次分钟级边界探测。缓存键带分钟号，跨分钟自动
+      // 每次都把 8 天的边界重新探一遍。缓存键带分钟号，跨分钟自动
       // 失效；单测显式传入不同 now 时也各自落在不同键上，互不串值。
       var minute = Math.floor(at / 60000);
       var cacheKey = rule.key + '|' + String(modelId || '') + '|' + String(modelName || '') + '|' + minute;
@@ -9190,16 +9440,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (cached) return cached;
       var date = new Date(at);
       var current = rule.window(date);
-      var until = 0;
-      var probe = new Date(date.getTime());
-      // 逐分钟向前探边界（最多 25 小时，跨周末也够）：规则本身是「时段」，
-      // 解析式子写死在代码里反而更容易和官方口径错位。
-      for (var step = 1; step <= 1500; step++) {
-        probe = new Date(date.getTime() + step * 60000);
-        var next = rule.window(probe);
-        if (next.active !== current.active) { until = probe.getTime(); break; }
-      }
-      if (!until) until = date.getTime() + 24 * 3600000;
+      // 规则本身是「时段」，解析式子写死在代码里反而更容易和官方口径错位，
+      // 所以仍按 window() 探测，只是把探测范围放到 8 天、步长先粗后细。
+      var until = usageDiscountFlip(rule, date);
       var value = {
         key: rule.key,
         active: current.active,
@@ -9523,14 +9766,18 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var tag = '';
       if (discount) {
         tag = '夜间折扣';
+        // 写死钟点而不是倒计时：结束/进入时刻可核对，也不用每秒重算。
+        var pctText = discount.ratio ? (Math.round(discount.ratio * 100) + '%') : '';
+        var clockText = discount.until ? usageClockText(discount.until, Date.now()) : '';
         if (discount.active) {
-          note = (discount.ratio ? ('已按 ' + Math.round(discount.ratio * 100) + '% 计价，') : '') +
-            '还有 ' + usageCountdownText(discount.until - Date.now()) + ' 结束';
-        } else {
+          if (!clockText) note = pctText ? ('已按 ' + pctText + ' 计价') : '折扣中';
+          else note = (pctText ? ('已按 ' + pctText + ' 计价，') : '折扣中，') + clockText + ' 结束';
+        } else if (clockText) {
           // 倒计时必须是句首字面量（「预计 …」），翻译器只从每个位置的首字符
           // 找 key：以 {time} 开头的模板永远匹配不到，英文界面就会剩半句中文。
-          note = '预计 ' + usageCountdownText(discount.until - Date.now()) + '后进入' +
-            (discount.ratio ? (' ' + Math.round(discount.ratio * 100) + '% 折扣') : '折扣时段');
+          note = '预计 ' + clockText + ' 起' + (pctText ? (' ' + pctText + ' 折扣') : '折扣');
+        } else {
+          note = '当前原价';
         }
       }
       // 图标永远从模型目录取（item 里带了就直接用，明细行只有 id 就回目录查），
@@ -9566,6 +9813,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       nameCell.setAttribute('data-wbs-cell', 'name');
       nameCell.appendChild(el('span', 'wbs-message-usage-model-title', info.modelName));
       row.appendChild(nameCell);
+      var callsCount = usageNumber(item.calls);
       var rateCell = usageMessageModelCell('rate', usageModelRateText(info.meta, { rate: info.rate }));
       if (info.rateSource === 'reference') rateCell.classList.add('is-reference');
       if (info.discount && info.discount.active) rateCell.classList.add('is-discount');
@@ -9575,10 +9823,16 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       row.appendChild(rateCell);
       row.appendChild(usageMessageModelCell('tokens', formatUsageTokens(item.tokens)));
       row.appendChild(usageMessageModelCell('credit', item.creditKnown ? formatUsageCredit(item.credit, true) : '—'));
-      // 角标与倒计时单独占第二行、横跨「名称 → 积分」：挤在名字右边会把
-      // DeepSeek-V4.1-Flash 这类长名字顶成三四行，整行高度失控。
-      if (info.tag || info.note) {
+      // 调用轮数、折扣角标与倒计时共用第二行、横跨「名称 → 积分」：
+      // 都挂在模型名下面单独成行，长模型名不再被挤成三行。
+      if (info.tag || info.note || callsCount > 0) {
         var meta = el('div', 'wbs-message-usage-model-meta');
+        if (callsCount > 0) {
+          var calls = el('span', 'wbs-message-usage-model-calls');
+          calls.setAttribute('data-wbs-cell', 'calls');
+          calls.textContent = usageModelCallsText(callsCount);
+          meta.appendChild(calls);
+        }
         if (info.tag) {
           var tag = el('span', 'wbs-message-usage-model-tag', info.tag);
           if (info.discount && info.discount.active) tag.classList.add('is-active');
@@ -9594,6 +9848,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var head = el('div', 'wbs-message-usage-model-row wbs-message-usage-model-head');
       head.appendChild(el('span', 'wbs-message-usage-model-cell wbs-message-usage-model-glyph'));
       head.appendChild(el('span', 'wbs-message-usage-model-cell', '模型'));
+      // 次数不再独占一列：总轮数在小节标题，单模型轮数在模型名下方一行。
       ['倍率', 'Token', '积分'].forEach(function (label) {
         head.appendChild(el('span', 'wbs-message-usage-model-cell wbs-message-usage-model-num', label));
       });
@@ -9603,25 +9858,44 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       });
       return table;
     }
-    // 「会话指标」展开键：以前只能悬浮偷看，浮层被正文挡住就等于没有，
-    // 现在给一枚常驻的展开按钮，点一下把会话指标与模型表留在卡片上。
-    function buildUsageMessageMore() {
+    // 「会话指标」图钉：悬浮只做偷看，点图钉才把会话指标与模型表固定在卡片下方。
+    function buildUsageMessageMore(pinned) {
       var more = el('button', 'wbs-message-usage-more');
       more.type = 'button';
-      more.setAttribute('aria-expanded', 'false');
-      more.setAttribute('aria-label', '会话指标');
-      more.title = '会话指标';
-      more.appendChild(el('i', 'wbs-message-usage-more-chevron'));
+      more.setAttribute('aria-pressed', pinned ? 'true' : 'false');
+      more.setAttribute('aria-label', pinned ? '取消固定' : '固定会话指标');
+      more.title = pinned ? '取消固定' : '固定会话指标';
+      more.innerHTML = usageIcon('pin');
       listen(more, 'click', function (event) {
         event.preventDefault();
         event.stopPropagation();
         var card = more.closest ? more.closest('.wbs-message-usage') : more.parentNode && more.parentNode.parentNode;
         if (!card) return;
-        var open = !card.classList.contains('is-open');
-        card.classList.toggle('is-open', open);
-        more.setAttribute('aria-expanded', open ? 'true' : 'false');
+        var next = !card.classList.contains('is-open');
+        card.classList.toggle('is-open', next);
+        more.setAttribute('aria-pressed', next ? 'true' : 'false');
+        more.setAttribute('aria-label', next ? '取消固定' : '固定会话指标');
+        more.title = next ? '取消固定' : '固定会话指标';
+        // 持久化：切到别的会话、重建消息卡后仍按这次选择展开或收起。
+        setMessageUsagePinned(next);
       });
       return more;
+    }
+    // 复用中的卡片也要对齐持久化状态：宿主可能把上一条消息的节点
+    // 挪给另一个会话（签名恰好没变），只靠建卡时加类会留下上一会话的展开态。
+    function syncUsageMessagePin(card) {
+      if (!card) return;
+      if (card.classList.contains('is-open') !== messageUsagePinned) {
+        card.classList.toggle('is-open', messageUsagePinned);
+      }
+      var more = card.querySelector('.wbs-message-usage-more');
+      if (!more) return;
+      var pressed = messageUsagePinned ? 'true' : 'false';
+      if (more.getAttribute('aria-pressed') === pressed) return;
+      more.setAttribute('aria-pressed', pressed);
+      var label = messageUsagePinned ? '取消固定' : '固定会话指标';
+      more.setAttribute('aria-label', label);
+      more.title = label;
     }
     function buildUsageMessageCard(turn, state, metrics, last, accent) {
       var card = el('div', 'wbs-message-usage');
@@ -9630,7 +9904,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       card.classList.toggle('is-streaming', !!turn.streaming);
       var head = el('div', 'wbs-message-usage-head');
       var title = el('span', 'wbs-message-usage-title');
-      title.setAttribute('title', '本轮实时指标，展开看会话指标与模型分布');
+      title.setAttribute('title', '本轮实时指标，悬浮看会话指标，图钉固定');
       title.appendChild(el('i', 'wbs-message-usage-dot'));
       title.appendChild(el('span', 'wbs-message-usage-title-text', '本轮指标'));
       head.appendChild(title);
@@ -9641,7 +9915,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       head.appendChild(model);
       // 整张卡只有一个开关（设置里的「会话指标」）：打开就三块全在，
       // 关掉连卡都不渲染，不存在「只留标题」的中间态。
-      if (last) head.appendChild(buildUsageMessageMore());
+      if (last) {
+        head.appendChild(buildUsageMessageMore(messageUsagePinned));
+        // 固定状态跨会话保留：重建卡片时直接按上次选择展开，不用再点一次。
+        if (messageUsagePinned) card.classList.add('is-open');
+      }
       card.appendChild(head);
       card.appendChild(usageMessageStatLine(turn, metrics, last, 'turn'));
       if (last) {
@@ -9650,11 +9928,18 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         // 滚动与每秒刷新都不会把正文顶来顶去。
         var pop = el('div', 'wbs-message-usage-pop');
         var session = el('div', 'wbs-message-usage-session');
-        session.appendChild(el('span', 'wbs-message-usage-subhead', '会话指标'));
+        var sessionHead = el('div', 'wbs-message-usage-session-head');
+        sessionHead.appendChild(el('span', 'wbs-message-usage-subhead', '会话指标'));
+        var rounds = el('span', 'wbs-message-usage-rounds');
+        rounds.setAttribute('data-wbs-session-rounds', '1');
+        rounds.textContent = usageSessionRoundsText(metrics ? metrics.cumulativeCalls : 0);
+        rounds.hidden = !rounds.textContent;
+        sessionHead.appendChild(rounds);
+        session.appendChild(sessionHead);
         var average = metrics && metrics.weightedTps !== null ? metrics.weightedTps : (metrics ? metrics.averageTps : null);
-        var sessionLine = el('div', 'wbs-message-usage-line');
+        var sessionLine = el('div', 'wbs-message-usage-line wbs-message-usage-line-session');
         sessionLine.appendChild(usageMessageStat('Token', metrics ? formatUsageTokens(metrics.cumulativeTokens) : '—', 'session-token'));
-        sessionLine.appendChild(usageMessageStat('积分', metrics && metrics.cumulativeCreditKnown ? formatUsageCredit(metrics.cumulativeCredit, true) : '—', 'session-credit'));
+        sessionLine.appendChild(usageMessageStat('积分', metrics && metrics.cumulativeCreditKnown ? usageCreditText(metrics.cumulativeCredit) : '—', 'session-credit'));
         sessionLine.appendChild(usageMessageStat('速度', average !== null && average !== undefined ? formatUsageSpeed(average) : '—', 'session-speed'));
         sessionLine.appendChild(usageMessageStat('耗时', metrics && metrics.cumulativeDurationMs > 0 ? formatUsageDuration(metrics.cumulativeDurationMs) : '—', 'session-duration'));
         session.appendChild(sessionLine);
@@ -9718,6 +10003,170 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     function usageMessageStatValue(card, key) {
       return card.querySelector('[data-wbs-stat="' + key + '"] .wbs-message-usage-stat-value');
     }
+    // ===== 数字刷新动效：上下滚字 =====
+    // 每次刷新只换这一格的文字，但数值一变就让旧数往上滚出、新数从下面滚进
+    // （数值变小则方向相反）。只做纵向位移、不做放大：行高与列宽都不动，
+    // 五列数字始终落在同一条竖线上。
+    // 全局动效开关、低负载、系统「减弱动态效果」任一命中就直接落最终值。
+    function usageStatMotionEnabled() {
+      try {
+        var root = document.documentElement;
+        if (root.getAttribute('data-wbs-usage-motion') === 'off') return false;
+        if (root.getAttribute('data-wbs-lite') === '1') return false;
+        if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return false;
+      } catch (_) {}
+      return true;
+    }
+    // 滚字容器：一行里混排「静态字符」与「滚动位」。静态字符（单位 K、百分号、
+    // 小数点、空格、× ）原样留在文档流里，只有值变了的数字位才会滚。
+    // 不放在文字节点里直接位移，是因为那样得靠 overflow:hidden 裁剪，
+    // 而 hidden 会把 inline-block 的基线改成下边距边，数字会整体抬高两三像素。
+    function usageStatRollWrap(node, create) {
+      var first = node && node.firstElementChild;
+      if (first && first.classList && first.classList.contains('wbs-stat-roll')) return first;
+      if (!create) return null;
+      var wrap = el('span', 'wbs-stat-roll');
+      node.textContent = '';
+      node.appendChild(wrap);
+      return wrap;
+    }
+    // 收尾监听按版本号重绑：热更新前创建的旧容器里挂着上一版监听，
+    // 那版认的是「整串」时的 to 节点，永远不会清掉逐位的旧数层。
+    var WBS_STAT_ROLL_BIND = 2;
+    function usageStatBindRoll(wrap) {
+      if (!wrap || wrap._wbsRollBind === WBS_STAT_ROLL_BIND) return;
+      if (wrap._wbsRollEnd) wrap.removeEventListener('animationend', wrap._wbsRollEnd);
+      var handler = function (event) {
+        var to = event.target;
+        var cell = to && to.parentNode;
+        if (!cell || !cell.classList || !cell.classList.contains('wbs-stat-cell')) return;
+        if (!to.classList || !to.classList.contains('wbs-stat-roll-to')) return;
+        cell.classList.remove('is-up');
+        var done = cell.querySelector('.wbs-stat-roll-from');
+        if (done) done.remove();
+      };
+      wrap._wbsRollEnd = handler;
+      wrap._wbsRollBind = WBS_STAT_ROLL_BIND;
+      wrap.addEventListener('animationend', handler);
+    }
+    // 单一位：新数在文档流里定宽定高，旧数是叠上去的一层绝对定位副本。
+    // 方向统一向上（旧数往上滚出、新数从下面滚进）：计数器只朝一个方向翻，
+    // 数值回落时也照样往上走，视线不会被来回换向拽住。
+    function usageStatRollCell(previous, next) {
+      var cell = el('span', 'wbs-stat-cell is-up');
+      var to = el('span', 'wbs-stat-roll-to');
+      to.textContent = next;
+      cell.appendChild(to);
+      var from = el('span', 'wbs-stat-roll-from');
+      from.setAttribute('aria-hidden', 'true');
+      from.textContent = previous;
+      cell.appendChild(from);
+      return cell;
+    }
+    // 按「数字串 / 非数字串」切分：240.8K → ['240.8', 'K']，×3 → ['×', '3']。
+    // 只让数字串参与逐位比较，单位与符号永远原地不动。
+    function usageStatRollTokens(text) {
+      var source = String(text === null || text === undefined ? '' : text);
+      var out = [];
+      var re = /\d+(?:[.,]\d+)*/g;
+      var last = 0;
+      var hit;
+      while ((hit = re.exec(source)) !== null) {
+        if (hit.index > last) out.push({ number: false, value: source.slice(last, hit.index) });
+        out.push({ number: true, value: hit[0] });
+        last = hit.index + hit[0].length;
+      }
+      if (last < source.length) out.push({ number: false, value: source.slice(last) });
+      return out;
+    }
+    function usageStatRollSameShape(prevTokens, nextTokens) {
+      if (prevTokens.length !== nextTokens.length) return false;
+      for (var i = 0; i < prevTokens.length; i++) {
+        if (prevTokens[i].number !== nextTokens[i].number) return false;
+      }
+      return true;
+    }
+    // 一个数字串里逐位比较：位数没变就只滚变了的那些位，
+    // 位数变了（9.9K → 10.2K）没法逐位对齐，整串滚一次。
+    function usageStatRollNumber(wrap, previous, next) {
+      if (previous.length !== next.length) {
+        wrap.appendChild(usageStatRollCell(previous, next));
+        return;
+      }
+      for (var i = 0; i < next.length; i++) {
+        var before = previous.charAt(i);
+        var after = next.charAt(i);
+        if (before === after) wrap.appendChild(document.createTextNode(after));
+        else wrap.appendChild(usageStatRollCell(before, after));
+      }
+    }
+    // previous 是这一格上一次显示的文字，next 是这次的文字。
+    // 只重画真正变化的那几个数字位：未变的位、单位、小数点全部原样输出，
+    // 所以「240.8K → 240.9K」只有一个字符在动，不是整串跟着抖。
+    function usageStatRollText(node, previous, next) {
+      var prev = String(previous === null || previous === undefined ? '' : previous);
+      var text = String(next === null || next === undefined ? '' : next);
+      var wrap = usageStatRollWrap(node, true);
+      usageStatBindRoll(wrap);
+      var prevTokens = usageStatRollTokens(prev);
+      var nextTokens = usageStatRollTokens(text);
+      while (wrap.firstChild) wrap.removeChild(wrap.firstChild);
+      // 结构变了（数字段数、顺序不同）只能整格滚：没有可对齐的位。
+      if (!usageStatRollSameShape(prevTokens, nextTokens)) {
+        wrap.appendChild(usageStatRollCell(prev, text));
+        return;
+      }
+      for (var i = 0; i < nextTokens.length; i++) {
+        var before = prevTokens[i].value;
+        var after = nextTokens[i].value;
+        if (!nextTokens[i].number) {
+          // 单位 / 符号：值没变就照抄；变了（K → M）整段滚一次。
+          if (before === after) wrap.appendChild(document.createTextNode(after));
+          else wrap.appendChild(usageStatRollCell(before, after));
+          continue;
+        }
+        if (before === after) wrap.appendChild(document.createTextNode(after));
+        else usageStatRollNumber(wrap, before, after);
+      }
+    }
+    // raw 是这一格的真实数值，formatter 把数值格式化成显示文本。
+    // 首次出现（没有上一帧读数）或动效关闭时直接落最终值、不滚：
+    // 否则长会话一滚动每张卡都从头滚一遍，反而眼花。
+    function usageAnimateStatNumber(node, raw, formatter) {
+      if (!node) return;
+      var value = Number(raw);
+      if (!isFinite(value) || value < 0) {
+        usageMessageSetText(node, formatter ? '' : raw);
+        node._wbsStatText = undefined;
+        return;
+      }
+      var finalText = formatter ? formatter(value) : String(Math.round(value));
+      var prevText = node._wbsStatText;
+      // 文字没变就不写 DOM：这一拍不滚、也不打断正在播的滚动。
+      if (prevText === finalText) return;
+      node._wbsStatText = finalText;
+      if (!usageStatMotionEnabled() || prevText === undefined) {
+        usageMessageSetText(node, finalText);
+        return;
+      }
+      // 「—」不是数字：从空态变成数字时直接落值，不把破折号滚上去。
+      if (prevText === '—' || prevText === '') {
+        usageMessageSetText(node, finalText);
+        return;
+      }
+      usageStatRollText(node, prevText, finalText);
+    }
+    // 数值格统一入口：known=false 直接置「—」并清掉上一帧读数，
+    // 避免积分从「未知 → 0」时沿用旧的显示文本。
+    function usagePatchStat(node, raw, formatter, known) {
+      if (!node) return;
+      if (known === false) {
+        node._wbsStatText = undefined;
+        usageMessageSetText(node, '—');
+        return;
+      }
+      usageAnimateStatNumber(node, raw, formatter);
+    }
     function patchUsageMessageCard(card, turn, state, metrics, last) {
       // 流式 → 完成只换一个类，不重建节点，卡片不会在回答写完的瞬间闪一下。
       card.classList.toggle('is-streaming', !!turn.streaming);
@@ -9735,16 +10184,24 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       // 也不把上一轮的速度当成本轮（那会让「本轮指标」在开头几秒说假话）。
       if (speed === null && last && metrics && !turn.streaming) speed = metrics.lastTps;
       var duration = usageMessageDuration(turn);
-      usageMessageSetText(usageMessageStatValue(card, 'turn-token'), formatUsageTokens(turn.tokens));
-      usageMessageSetText(usageMessageStatValue(card, 'turn-credit'), turn.creditKnown ? formatUsageCredit(turn.credit, true) : '—');
-      usageMessageSetText(usageMessageStatValue(card, 'turn-speed'), speed !== null ? formatUsageSpeed(speed) : '—');
-      usageMessageSetText(usageMessageStatValue(card, 'turn-duration'), duration > 0 ? formatUsageDuration(duration) : '—');
+      // 数值走补间：Token / 积分 / 速度 / 耗时每秒变化时都有数字在跑的感觉。
+      usagePatchStat(usageMessageStatValue(card, 'turn-token'), turn.tokens, formatUsageTokens, true);
+      usagePatchStat(usageMessageStatValue(card, 'turn-credit'), turn.credit, usageCreditText, turn.creditKnown);
+      usagePatchStat(usageMessageStatValue(card, 'turn-speed'), speed, formatUsageSpeed, speed !== null);
+      usagePatchStat(usageMessageStatValue(card, 'turn-duration'), duration, formatUsageDuration, duration > 0);
       if (!last || !metrics) return;
       var average = metrics.weightedTps !== null ? metrics.weightedTps : metrics.averageTps;
-      usageMessageSetText(usageMessageStatValue(card, 'session-token'), formatUsageTokens(metrics.cumulativeTokens));
-      usageMessageSetText(usageMessageStatValue(card, 'session-credit'), metrics.cumulativeCreditKnown ? formatUsageCredit(metrics.cumulativeCredit, true) : '—');
-      usageMessageSetText(usageMessageStatValue(card, 'session-speed'), average !== null && average !== undefined ? formatUsageSpeed(average) : '—');
-      usageMessageSetText(usageMessageStatValue(card, 'session-duration'), metrics.cumulativeDurationMs > 0 ? formatUsageDuration(metrics.cumulativeDurationMs) : '—');
+      usagePatchStat(usageMessageStatValue(card, 'session-token'), metrics.cumulativeTokens, formatUsageTokens, true);
+      usagePatchStat(usageMessageStatValue(card, 'session-credit'), metrics.cumulativeCredit, usageCreditText, metrics.cumulativeCreditKnown);
+      usagePatchStat(usageMessageStatValue(card, 'session-speed'), average, formatUsageSpeed, average !== null && average !== undefined);
+      usagePatchStat(usageMessageStatValue(card, 'session-duration'), metrics.cumulativeDurationMs, formatUsageDuration, metrics.cumulativeDurationMs > 0);
+      // 会话轮数在小节标题右侧：跟着上面的数字一起动，空值不占位。
+      var rounds = card.querySelector('[data-wbs-session-rounds]');
+      if (rounds) {
+        var roundsText = usageSessionRoundsText(metrics.cumulativeCalls);
+        if (rounds.textContent !== roundsText) rounds.textContent = roundsText;
+        rounds.hidden = !roundsText;
+      }
       var models = usageMessageModels(state);
       for (var i = 0; i < models.length; i++) {
         var row = card.querySelector('[data-wbs-model-row="' + i + '"]');
@@ -9753,10 +10210,29 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var info = usageModelRowInfo(item);
         usageMessageSetText(row.querySelector('[data-wbs-cell="name"] .wbs-message-usage-model-title'), info.modelName);
         usageMessageSetText(row.querySelector('[data-wbs-cell="rate"]'), usageModelRateText(info.meta, { rate: info.rate }));
+        // 调用轮数挂在模型名下面那一行：只换文本，不参与滚字，列宽不受影响。
+        // 从「没有调用」变成「有调用」时补出节点，不重建整张卡。
+        var callsText = usageModelCallsText(item.calls);
+        var callsCell = row.querySelector('[data-wbs-cell="calls"]');
+        if (!callsCell && callsText) {
+          var metaRow = row.querySelector('.wbs-message-usage-model-meta');
+          if (!metaRow) {
+            metaRow = el('div', 'wbs-message-usage-model-meta');
+            row.appendChild(metaRow);
+          }
+          callsCell = el('span', 'wbs-message-usage-model-calls');
+          callsCell.setAttribute('data-wbs-cell', 'calls');
+          metaRow.insertBefore(callsCell, metaRow.firstChild);
+        }
+        if (callsCell) {
+          if (callsCell.textContent !== callsText) callsCell.textContent = callsText;
+          callsCell.hidden = !callsText;
+        }
         // 倒计时每秒都在走：只改这一行文本，角标与列宽不动。
         usageMessageSetText(row.querySelector('.wbs-message-usage-model-note'), info.note);
-        usageMessageSetText(row.querySelector('[data-wbs-cell="tokens"]'), formatUsageTokens(item.tokens));
-        usageMessageSetText(row.querySelector('[data-wbs-cell="credit"]'), item.creditKnown ? formatUsageCredit(item.credit, true) : '—');
+        // 模型表里的 Token / 积分也跟着补间，和上面两排数字的动效一致。
+        usageAnimateStatNumber(row.querySelector('[data-wbs-cell="tokens"]'), Number(item.tokens) || 0, formatUsageTokens);
+        usagePatchStat(row.querySelector('[data-wbs-cell="credit"]'), Number(item.credit) || 0, usageCreditText, !!item.creditKnown);
         var rateCell = row.querySelector('[data-wbs-cell="rate"]');
         if (rateCell) rateCell.classList.toggle('is-discount', !!(info.discount && info.discount.active));
       }
@@ -9933,6 +10409,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           // 数字变了只改文本，不换节点：卡片高度稳定，滚动时不会抽搐。
           patchUsageMessageCard(card, turn, state, metrics, last);
         }
+        // 卡片复用或重建后统一对齐图钉的持久化状态。
+        if (last) syncUsageMessagePin(card);
         // footer 外面还包了一层操作栏容器；卡片插到这一整块之前，正文之后、操作栏之上。
         var footerBlock = footer;
         while (footerBlock && footerBlock.parentNode && footerBlock.parentNode !== body) footerBlock = footerBlock.parentNode;
@@ -9943,6 +10421,32 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         }
       }
       conversationUsage.cardsMounted = true;
+      armUsageDiscountRefresh(state);
+    }
+    // 折扣时段是整点边界：到点重画一次，挂着的卡片才会从「5 折」翻回「原价」。
+    // 用一次性闹钟而不是常驻轮询——空闲时多一个 60 秒定时器纯属白烧 CPU。
+    function armUsageDiscountRefresh(state) {
+      if (!alive) return;
+      var models = usageMessageModels(state);
+      var next = 0;
+      for (var i = 0; i < models.length; i++) {
+        var discount = usageDiscountState(models[i].modelId, models[i].modelName, Date.now());
+        if (!discount || !discount.until) continue;
+        if (!next || discount.until < next) next = discount.until;
+      }
+      if (!next) return;
+      if (conversationUsage.discountTimer && conversationUsage.discountAt === next) return;
+      if (conversationUsage.discountTimer) clearTimeout(conversationUsage.discountTimer);
+      conversationUsage.discountAt = next;
+      conversationUsage.discountTimer = setTimeout(function () {
+        conversationUsage.discountTimer = null;
+        conversationUsage.discountAt = 0;
+        if (!alive) return;
+        syncMessageUsageCards(conversationUsage.state);
+        if (conversationUsage.popover && !conversationUsage.popover.hidden) {
+          renderUsageOverlaySections(conversationUsage.state);
+        }
+      }, Math.max(1500, next - Date.now() + 1500));
     }
     // 星尘与粒子是纯装饰层：低负载下延迟到关闭低负载后再建，
     // 避免在低负载用户的浮层里常驻 40 个不参与显示的子节点。
@@ -10047,7 +10551,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         configButton.setAttribute('aria-pressed', 'false');
         configButton.innerHTML = usageIcon('settings-2');
         titleActions.appendChild(configButton);
-        // 图钉：只切换固定显示，钉住后仍可拖动，左边缘出现调宽手柄。
+        // 图钉：只切换固定显示；浮层打开时左边缘本来就能调宽，不依赖钉住。
         var pinButton = el('button', 'wbs-session-usage-pin');
         pinButton.type = 'button';
         pinButton.title = '钉住小窗';
@@ -10068,7 +10572,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         // 设置模式提示条：只留一句必要性说明，去掉图标与退出提示（Esc 与点外部本就可用）。
         var configBar = el('div', 'wbs-usage-config-bar');
         configBar.hidden = true;
-        configBar.appendChild(el('span', 'wbs-usage-config-text', '拖动排序，点滑条换样式'));
+        configBar.appendChild(el('span', 'wbs-usage-config-text', '拖动排序'));
         popover.appendChild(configBar);
         // 滑条样式面板：挂在 body 上，才能贴在小窗左侧或右侧，不被浮层的裁剪与模糊影响。
         var stalePanel = document.querySelector('.wbs-usage-slider-config');
@@ -10077,7 +10581,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         sliderConfig.hidden = true;
         document.body.appendChild(sliderConfig);
         conversationUsage.sliderConfig = sliderConfig;
-        // 钉住后浮层左边缘的调宽手柄。
+        // 浮层左边缘的调宽手柄：打开即可用，钉住只影响是否常显。
         var resizeHandle = el('span', 'wbs-session-usage-resize');
         resizeHandle.setAttribute('aria-hidden', 'true');
         popover.appendChild(resizeHandle);
@@ -10106,6 +10610,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         popover.appendChild(hero);
         listen(legendToggle, 'click', function () {
           conversationUsage.legendCollapsed = !conversationUsage.legendCollapsed;
+          try { localStorage.setItem('wbs-usage-legend-collapsed', conversationUsage.legendCollapsed ? '1' : '0'); } catch (_) {}
           applyUsageLegendCollapse(hero);
         });
 
@@ -10221,15 +10726,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         popover.appendChild(emptyState);
 
         // 指标瓦片与模型明细已搬到每条回答消息末尾，小窗只保留上下文与生成设置。
-        // 设置模式：每个模块各带抓手，可整体拖动排序。
+        // 设置模式：不再渲染左侧抓手，按下模块任意位置即可整体拖动排序。
         var modulePairs = [['context', hero], ['model', modelSection], ['controls', controls]];
         for (var mp = 0; mp < modulePairs.length; mp++) {
-          var moduleNode = modulePairs[mp][1];
-          moduleNode.setAttribute('data-usage-module', modulePairs[mp][0]);
-          var moduleGrip = el('span', 'wbs-usage-module-grip');
-          moduleGrip.innerHTML = usageIcon('grip-vertical');
-          moduleGrip.setAttribute('aria-hidden', 'true');
-          moduleNode.insertBefore(moduleGrip, moduleNode.firstChild);
+          modulePairs[mp][1].setAttribute('data-usage-module', modulePairs[mp][0]);
         }
         wireUsageConfigMode(popover, configButton, configBar, sliderConfig, controls);
         applyUsagePinState(conversationUsage.pinned);
@@ -10282,10 +10782,23 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           conversationUsage.lastSliderCommit = { kind: kind, value: value, at: now };
           return false;
         };
-        var applyCtxLength = function (length) {
-          var official = usageOfficialContext();
+        // 本地刚提交的值记进对齐账本，避免下一拍自动对齐把同一个值再写一次。
+        var markUsagePrefLedger = function (field, value, modelId) {
+          var scope = String(conversationUsage.surfaceId || '') + '|' + String(modelId || '');
+          if (!conversationUsage.prefLedger || conversationUsage.prefLedger.scope !== scope) {
+            conversationUsage.prefLedger = { scope: scope, context: '', thinking: '' };
+          }
+          conversationUsage.prefLedger[field] = String(value);
+        };
+        var applyCtxLength = function (length, official) {
+          official = official || usageOfficialContext();
           if (!official || !official.onContextWindow || !(length > 0)) return false;
           official.onContextWindow(length);
+          // 按模型记住这一档：新会话/切回旧会话由 usageModelPrefAlign 自动对齐，
+          // 用户不用每开一个会话都重新拨窗口。
+          rememberUsageModelPref(official.modelId, { contextLength: length });
+          markUsagePrefLedger('context', length, official.modelId);
+          conversationUsage.officialCacheAt = 0;
           syncUsageOfficialViews(300);
           return true;
         };
@@ -10452,8 +10965,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           if (conversationUsage.draggingSlider === 'context') conversationUsage.draggingSlider = '';
           ctxSlider.track.classList.remove('is-dragging');
         });
-        var applyThinkStop = function (stop) {
-          var official = usageOfficialContext();
+        var applyThinkStop = function (stop, official) {
+          official = official || usageOfficialContext();
           if (!official || !stop) return false;
           if (stop.value === 'off') {
             if (!official.onThinking) return false;
@@ -10465,6 +10978,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             if (!official.onEffort) return false;
             official.onEffort(stop.value);
           }
+          // 按模型记住思考强度：宿主默认每次新会话回到「高」，用户把某个模型
+          // 拨到最高之后不该每次重来。关掉思考只记开关，保留上次强度。
+          if (stop.value === 'off') rememberUsageModelPref(official.modelId, { thinking: false });
+          else if (stop.value === 'on') rememberUsageModelPref(official.modelId, { thinking: true });
+          else rememberUsageModelPref(official.modelId, { thinking: true, effort: stop.value });
+          markUsagePrefLedger('thinking', stop.value, official.modelId);
+          conversationUsage.officialCacheAt = 0;
           syncUsageOfficialViews(300);
           return true;
         };
@@ -10611,6 +11131,76 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       conversationUsage.officialCacheAt = now;
       return conversationUsage.officialCache;
     }
+    // ── 按模型对齐上下文窗口与思考强度 ──
+    // 宿主把窗口与强度存成会话级偏好：新会话、切回旧会话、切模型都会回到默认
+    // （思考强度默认「高」）。这里在会话/模型变化后的第一拍，把用户给该模型
+    // 记住的档位写回宿主一次；同一模型同一会话只写一次，用户之后在宿主里
+    // 临时改动不会被反复覆盖，下次进会话或切回该模型时再按记住的值对齐。
+    function usageModelPrefAlign(official) {
+      if (!official || !official.modelId) return;
+      if (conversationUsage.configuring || conversationUsage.draggingSlider) return;
+      // 刚换模型时宿主还在重配档位表，抢写会写进旧表。
+      if (Date.now() - usageNumber(conversationUsage.modelSwitchAt) < 1200) return;
+      if (usageHostStreaming()) return;
+      var pref = usageModelPref(official.modelId);
+      if (!pref) return;
+      var surfaceId = String(conversationUsage.surfaceId || '');
+      var scope = surfaceId + '|' + official.modelId;
+      var ledger = conversationUsage.prefLedger;
+      if (!ledger || ledger.scope !== scope) {
+        ledger = conversationUsage.prefLedger = { scope: scope, context: '', thinking: '' };
+      }
+      // 先判断「需要写吗」；缓存可能落后一拍，真要写时再现读官方桥。
+      var prefLength = usageNumber(pref.contextLength);
+      var cachedLengths = official.lengths || [];
+      var needContext = prefLength > 0 && cachedLengths.indexOf(prefLength) >= 0 &&
+        usageNumber(official.selectedLength) !== prefLength && ledger.context !== String(prefLength);
+      var cachedPlan = usageThinkStops(official);
+      var cachedTarget = usageModelPrefThinkIndex(official.modelId, cachedPlan.stops);
+      var cachedHost = cachedPlan.stops[usageThinkIndex(official, cachedPlan.stops)];
+      var needThinking = !cachedPlan.locked && cachedTarget >= 0 &&
+        (!cachedHost || cachedHost.value !== cachedPlan.stops[cachedTarget].value) &&
+        ledger.thinking !== cachedPlan.stops[cachedTarget].value;
+      if (!needContext && !needThinking) return;
+      var live = usageOfficialContext();
+      if (!live || !live.modelId || String(live.modelId) !== String(official.modelId)) return;
+      var writes = 0;
+      // 上下文窗口：档位表里确实有这一档、宿主当前又不是它，才补写一次。
+      var liveLengths = live.lengths || [];
+      if (prefLength > 0 && typeof live.onContextWindow === 'function' &&
+          liveLengths.indexOf(prefLength) >= 0 && usageNumber(live.selectedLength) !== prefLength &&
+          ledger.context !== String(prefLength)) {
+        ledger.context = String(prefLength);
+        var sorted = liveLengths.slice().sort(function (a, b) { return usageNumber(a) - usageNumber(b); });
+        setUsageSliderDraft('context', prefLength, sorted.indexOf(prefLength), usageWindowLabel(prefLength));
+        live.onContextWindow(prefLength);
+        writes++;
+      }
+      // 思考强度：按记住的档位找停靠点，宿主回报的值不同才补写一次。
+      var plan = usageThinkStops(live);
+      var target = usageModelPrefThinkIndex(live.modelId, plan.stops);
+      if (!plan.locked && target >= 0) {
+        var stop = plan.stops[target];
+        var hostStop = plan.stops[usageThinkIndex(live, plan.stops)];
+        var hostValue = hostStop ? hostStop.value : '';
+        var canWrite = stop.value === 'off' || stop.value === 'on'
+          ? typeof live.onThinking === 'function'
+          : typeof live.onEffort === 'function';
+        if (canWrite && hostValue !== stop.value && ledger.thinking !== stop.value) {
+          ledger.thinking = stop.value;
+          setUsageSliderDraft('thinking', stop.value, target, stop.label);
+          if (stop.value === 'off' || stop.value === 'on') live.onThinking(stop.value !== 'off');
+          else live.onEffort(stop.value);
+          writes++;
+        }
+      }
+      if (!writes) return;
+      // 宿主偏好异步落盘：作废读数缓存并补两拍重绘，滑条先按本地草稿显示。
+      conversationUsage.officialCacheAt = 0;
+      conversationUsage.metricsDirty = true;
+      syncUsageOfficialViews(300);
+      syncUsageOfficialViews(900);
+    }
     // 变更签名：流式期间 store 频繁触发，只有消息数/末条状态变化才重算（800ms tick 与 subscribe 共用）
     function usageSignature(messages) {
       // 官方读数字段单独进签名：用户从宿主选择器改窗口或思考强度时，
@@ -10673,6 +11263,16 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (!changed) return;
       renderConversationUsage(collectConversationUsage(messages));
       syncMessageUsageCards(conversationUsage.state);
+    }
+    // 直接从 store 取一次最新消息：开窗与切会话时用，不等订阅回调的下一拍。
+    function refreshUsageMessagesFromStore() {
+      var controller = conversationUsage.controller;
+      if (!controller || !controller.messageStore) return false;
+      var snapshot = null;
+      try { snapshot = controller.messageStore.getState(); } catch (_) { snapshot = null; }
+      if (!snapshot || !Array.isArray(snapshot.messages)) return false;
+      maybeRenderUsage(snapshot.messages);
+      return true;
     }
     function bindUsageController(controller) {
       if (conversationUsage.controller === controller) {
@@ -10797,11 +11397,19 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         conversationUsage.messages = [];
         conversationUsage.state = null;
         conversationUsage.pendingSwitchAt = Date.now();
+        // 官方读数同样是上一个会话的：缓存一并作废，否则第一帧画的是旧窗口与旧模型。
+        conversationUsage.officialCacheAt = 0;
+        conversationUsage.metricsDirty = true;
         removeUsageMessageCards();
         renderConversationUsage(collectConversationUsage([]));
-        // 宿主异步换 DOM：稍后连补两拍，新会话消息到齐后立刻画出来。
+        // 宿主异步换 DOM：稍后连补几拍，新会话消息到齐后立刻画出来。
+        // 新会话的输入区与官方 provider 在慢机器上要一秒左右才挂稳，
+        // 只补 180/360 会错过，小窗就停在空态直到用户点一下模型。
         setBuildTimeout(function () { syncConversationUsage(true); }, 180);
         setBuildTimeout(function () { syncConversationUsage(true); }, 360);
+        setBuildTimeout(function () { syncConversationUsage(true); }, 700);
+        setBuildTimeout(function () { syncConversationUsage(true); }, 1200);
+        setBuildTimeout(function () { syncConversationUsage(true); }, 2000);
       }
       bindUsageController(surface ? usageController(surface.id) : null);
       // CodeDaddy 的 CN 新版聊天没有带 messageStore 的 controller，
@@ -10880,6 +11488,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       // 卡片补挂定时器、拖拽/调宽会话与 body 级浮层都要随模块销毁一起清掉，
       // 否则重复注入或刷新后会留下孤儿定时器与监听。
       if (conversationUsage.cardSyncTimer) { clearTimeout(conversationUsage.cardSyncTimer); conversationUsage.cardSyncTimer = null; }
+      if (conversationUsage.discountTimer) { clearTimeout(conversationUsage.discountTimer); conversationUsage.discountTimer = null; }
       if (conversationUsage.dragCleanup) { try { conversationUsage.dragCleanup(false); } catch (_) {} conversationUsage.dragCleanup = null; }
       if (conversationUsage.resizeCleanup) { try { conversationUsage.resizeCleanup(false); } catch (_) {} conversationUsage.resizeCleanup = null; }
       if (conversationUsage.modelMenu) conversationUsage.modelMenu.remove();
@@ -29493,8 +30102,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-usage-tile:hover{border-color:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 35%,transparent)}',
     '.wbs-session-usage-detail-head{background:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 6%,transparent)}',
     '.wbs-usage-config-bar{box-shadow:0 4px 14px color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 12%,transparent)}',
-    '.wbs-usage-module-grip{background:var(--wbs-usage-accent-soft,rgba(139,92,246,.10));color:var(--wbs-usage-accent,#8b5cf6)}',
-    '.wbs-usage-module-grip:hover{background:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 24%,transparent)}',
     '.wbs-session-usage-config[aria-pressed="true"]{background:var(--wbs-usage-accent-soft,rgba(139,92,246,.16));color:var(--wbs-usage-accent,#8b5cf6)}',
     '.wbs-session-usage-pin[aria-pressed="true"]{color:var(--wbs-usage-accent,#8b5cf6);background:var(--wbs-usage-accent-soft,rgba(139,92,246,.14))}',
     '.wbs-usage-config-bar{border-color:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 40%,transparent);background:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 7%,transparent)}',
@@ -29510,7 +30117,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-session-usage-slider-value{color:var(--wbs-slider-ink,var(--wbs-slider-color,#8b5cf6))}',
     '.wbs-session-usage-cache-fill{background:var(--wbs-usage-accent,#8b5cf6)}',
     '.wbs-session-usage-slider-head{justify-content:space-between}',
-    // 标题栏图钉与钉住后的调宽手柄。
+    // 标题栏图钉与浮层左边缘的调宽手柄。
     '.wbs-session-usage-title-actions{display:inline-flex;align-items:center;gap:2px;flex:0 0 auto}',
     '.wbs-session-usage-pin{display:inline-flex;align-items:center;justify-content:center;flex:0 0 28px;width:28px;height:28px;padding:0;border:0;border-radius:8px;background:transparent;color:var(--wbs-usage-text-tertiary);font:inherit;line-height:1;cursor:pointer;transition:background var(--wbs-usage-duration-fast) var(--wbs-usage-ease),color var(--wbs-usage-duration-fast) var(--wbs-usage-ease)}',
     '.wbs-session-usage-pin:hover,.wbs-session-usage-pin:focus-visible{background:var(--wb-bg-hover,#f2f2f7);color:var(--wb-color-text-primary,#1d1d1f)}',
@@ -29519,7 +30126,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // 调宽手柄平时完全隐形：以前左边缘常驻一条深色竖条，深色主题下就是小窗中间
     // 粘了块黑胶布。现在只有指针进入左边缘（准备调宽）时才亮起。
     '.wbs-session-usage-resize{position:absolute;left:0;top:20px;bottom:16px;width:10px;z-index:2;display:none;cursor:ew-resize;touch-action:none}',
-    '.wbs-session-usage-popover.is-pinned .wbs-session-usage-resize{display:block}',
+    '.wbs-session-usage-popover:not([hidden]) .wbs-session-usage-resize{display:block}',
     '.wbs-session-usage-resize::after{content:"";position:absolute;left:4px;top:50%;width:2px;height:30px;margin-top:-15px;border-radius:2px;background:var(--wbs-usage-accent,#8b5cf6);opacity:0;transition:opacity .15s ease}',
     '.wbs-session-usage-resize:hover::after{opacity:.8}',
     'html.cb-dark .wbs-session-usage-pin,html[data-theme="dark"] .wbs-session-usage-pin,body[data-vscode-theme-name*="dark" i] .wbs-session-usage-pin{color:var(--wb-icon-secondary,rgba(255,255,255,.7))}',
@@ -29901,7 +30508,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-style-options button span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
     '.wbs-style-swatch{position:relative;flex:0 0 26px;width:26px;height:10px;border-radius:999px;background:linear-gradient(90deg,#4c1d95 0%,#7c3aed 46%,#c084fc 100%);box-shadow:inset 0 0 0 1px rgba(255,255,255,.2)}',
     '.wbs-style-swatch::after{content:"";position:absolute;right:0;top:50%;width:10px;height:10px;margin-top:-5px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.25)}',
-    '.wbs-style-swatch.is-gemini{background:linear-gradient(90deg,#1e3a8a 0%,#4d93f8 52%,#c4b5fd 100%)}',
+    '.wbs-style-swatch.is-gemini{background:linear-gradient(90deg,#4c1d95 0%,#7c3aed 52%,#c4b5fd 100%)}',
     '.wbs-style-swatch.is-claude{background:linear-gradient(90deg,#3f2a21 0%,#d97757 58%,#f4a37f 100%)}',
     '.wbs-style-swatch.is-deepseek{background:linear-gradient(90deg,#1e3a8a 0%,#4d6bfe 56%,#a5c4ff 100%)}',
     '.wbs-style-swatch.is-kimi{background:linear-gradient(90deg,#0f0f0f 0%,#3f3f46 58%,#d4d4d8 100%)}',
@@ -29912,12 +30519,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-usage-config-bar{display:flex;align-items:center;gap:7px;margin:0 0 10px;padding:8px 10px;border-radius:var(--wbs-usage-radius-inner);border:1px solid color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 28%,transparent);background:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 7%,transparent);font-size:12px;line-height:1.4;color:var(--wbs-usage-text-secondary)}',
     '.wbs-usage-config-bar[hidden]{display:none}',
     '.wbs-usage-config-text{flex:1 1 auto;min-width:0;font-weight:500}',
-    // 抓手放在模块左侧预留的空槽里并纵向居中：以前绝对定位压在左上角，
-    // 正好盖住「进行中」「模型」「上下文窗口」这些标题，进入设置就像两套 UI 打架。
-    '.wbs-usage-module-grip{display:none;position:absolute;left:0;top:50%;transform:translateY(-50%);z-index:2;width:14px;height:18px;align-items:center;justify-content:center;border-radius:4px;background:transparent;color:var(--wbs-usage-text-tertiary,#8a8f99);opacity:.75;font-size:11px;line-height:1;cursor:grab;touch-action:none}',
-    '.is-configuring .wbs-usage-module-grip{display:inline-flex}',
-    '.is-configuring .wbs-usage-module-grip:hover{opacity:1;color:var(--wbs-usage-accent,#8b5cf6);background:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 12%,transparent)}',
-    '.is-configuring [data-usage-module]{position:relative;padding-left:18px;outline:1px dashed color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 26%,transparent);outline-offset:2px;border-radius:10px}',
+    // 抓手已去掉：设置模式下整块模块都能拖，不再为抓手预留左侧空槽。
+    '.is-configuring [data-usage-module]{outline:1px dashed color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 26%,transparent);outline-offset:2px;border-radius:10px;cursor:grab;touch-action:none}',
     '.is-configuring [data-usage-module].is-dragging{opacity:.72;outline-color:var(--wbs-usage-accent,#8b5cf6)}',
     '.is-configuring .wbs-usage-tile{cursor:pointer;touch-action:none}',
     '.wbs-usage-tile.is-off{opacity:.42;border-style:dashed;filter:grayscale(.7)}',
@@ -29948,7 +30551,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-usage-slider-config-item.is-active{background:var(--wbs-usage-accent-soft,rgba(139,92,246,.12));border-color:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 42%,transparent);box-shadow:0 4px 14px color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 16%,transparent)}',
     '.wbs-usage-slider-item-head{display:flex;align-items:center;gap:6px;min-width:0}',
     '.wbs-usage-slider-item-name{font-size:12px;font-weight:600;color:var(--wbs-usage-text,#1f1f1f);line-height:1.4}',
-    '.wbs-usage-slider-item-tag{font-size:11px;line-height:1.4;color:var(--wbs-usage-text-tertiary,#8a8f98)}',
     '.wbs-usage-slider-item-check{margin-left:auto;font-style:normal;font-size:12px;font-weight:700;color:var(--wbs-usage-accent,#8b5cf6);opacity:0;transition:opacity .12s ease}',
     '.wbs-usage-slider-config-item.is-active .wbs-usage-slider-item-check{opacity:1}',
     '.wbs-usage-slider-item-capsule{border-radius:inherit}',
@@ -29962,8 +30564,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-usage-slider-config-item.is-deepseek .wbs-usage-slider-item-capsule{box-shadow:inset 0 0 14px rgba(77,107,254,.35)}',
     '.wbs-usage-slider-config-item.is-kimi .wbs-usage-slider-item-dots{background:repeating-linear-gradient(90deg,rgba(255,255,255,.20) 0 1px,transparent 1px 4px);opacity:.55}',
     '.wbs-usage-slider-config-item.is-kimi .wbs-usage-slider-item-dot{display:none}',
-    '.wbs-usage-slider-config-item.is-hidden .wbs-usage-slider-item-capsule.is-off{background:transparent;border:1px dashed color-mix(in srgb,var(--wbs-usage-text,#1f1f1f) 22%,transparent)}',
-    '.wbs-usage-slider-config-item.is-hidden .wbs-usage-slider-item-fill{width:0;background:color-mix(in srgb,var(--wbs-usage-text,#1f1f1f) 10%,transparent)!important}',
     '@keyframes wbs-item-sheen{0%{transform:translateX(-36%)}60%,100%{transform:translateX(120%)}}',
     // 钉住状态只换颜色与底色，不再旋转图钉：rotate(45deg) 绕 14px 盒中心转，
     // 图钉本身的重心偏低，转完会明显偏出按钮中心，三个图标看着就不齐。
@@ -30023,8 +30623,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-session-usage-slider-title::before{width:4px;height:4px;box-shadow:0 0 0 2px color-mix(in srgb,var(--wbs-slider-color,#8b5cf6) 14%,transparent)}',
     '.wbs-session-usage-popover.is-pinned{border-color:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 42%,var(--wbs-usage-border));box-shadow:0 0 0 1px color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 10%,transparent),var(--wbs-usage-shadow-panel)}',
     '.wbs-session-usage-popover.is-configuring{border-color:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 52%,var(--wbs-usage-border))}',
-    '.wbs-usage-module-grip{display:none;width:14px;height:18px}',
-    '.is-configuring .wbs-usage-module-grip{display:flex}',
     // 设置预览与正式胶囊使用同一套类名、尺寸、分层、主题手柄和关键帧。
     '.wbs-usage-slider-config{padding:10px;border-radius:14px}',
     '.wbs-usage-slider-config-head{margin-bottom:6px;padding-bottom:6px}',
@@ -30032,13 +30630,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-usage-slider-config-item{gap:3px;padding:6px 7px;border-radius:9px}',
     '.wbs-usage-slider-item-head{line-height:1.3}',
     '.wbs-usage-slider-item-name{font-size:11px}',
-    '.wbs-usage-slider-item-tag{font-size:10px}',
     '.wbs-usage-slider-item-slider{display:block;width:100%}',
     '.wbs-usage-slider-item-slider .wbs-session-usage-slider-track{height:24px;cursor:inherit}',
     '.wbs-usage-slider-item-slider .wbs-session-usage-slider-star-dot{background:var(--wbs-preview-star,#fff);box-shadow:0 0 5px var(--wbs-preview-star,#fff)}',
     '.wbs-usage-slider-item-slider .wbs-session-usage-slider-energy{animation:none}',
-    '.wbs-usage-slider-config-item.is-hidden .wbs-usage-slider-item-capsule{height:24px}',
-    '.wbs-usage-slider-config-item.is-hidden .wbs-usage-slider-item-knob{width:24px;height:24px;top:0;margin-left:-12px}',
     '@keyframes wbs-usage-preview-breathe{0%,100%{filter:brightness(1)}50%{filter:brightness(1.16)}}',
     // Codex：精密、直角、扫描线，整窗采用更紧的几何与等宽数字。
     '.wbs-session-usage-popover[data-usage-slider-style="codex"]{--wbs-usage-radius-panel:12px;--wbs-usage-radius-inner:7px;--wbs-usage-accent:#10a37f;--wbs-usage-accent-soft:rgba(16,163,127,.14);--wbs-usage-theme-rail:linear-gradient(90deg,#b1a7ff,#3941ff 58%,#10a37f);--wbs-usage-theme-tint:rgba(16,163,127,.08);--wbs-usage-theme-glow:rgba(57,65,255,.13);--wbs-usage-theme-glow-soft:rgba(16,163,127,.06)}',
@@ -30046,10 +30641,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // Codex 不再叠扫描线：1px 横纹放在 24px 胶囊上只像脏点，星光与极光已经够用。
     // Codex 也保留星尘：五套主题现在共用同一套「填充 + 流星光」语言，
     // 差异只在颜色与几何，不再靠删掉整层效果制造所谓“风格”。
-    // Gemini：四色光谱梁、星形手柄与流动光带。
-    '.wbs-session-usage-popover[data-usage-slider-style="gemini"]{--wbs-usage-radius-panel:18px;--wbs-usage-radius-inner:12px;--wbs-usage-accent:#6366f1;--wbs-usage-accent-soft:rgba(99,102,241,.14);--wbs-usage-theme-rail:linear-gradient(90deg,#4285f4,#9b72cb 38%,#d96570 68%,#f4b400);--wbs-usage-theme-glow:rgba(66,133,244,.17);--wbs-usage-theme-glow-soft:rgba(217,101,112,.08)}',
-    '.wbs-session-usage-popover[data-usage-slider-style="gemini"]::before{height:3px;background:linear-gradient(90deg,#4285f4,#9b72cb 38%,#d96570 68%,#f4b400);opacity:.9}',
-    '.wbs-session-usage-popover[data-usage-slider-style="gemini"] .wbs-session-usage-hero-pct{background:linear-gradient(92deg,#4285f4,#8b5cf6 55%,#d96570);-webkit-background-clip:text;background-clip:text;color:transparent}',
+    // Gemini：紫色光束、星形手柄与流动光带。
+    '.wbs-session-usage-popover[data-usage-slider-style="gemini"]{--wbs-usage-radius-panel:18px;--wbs-usage-radius-inner:12px;--wbs-usage-accent:#8b5cf6;--wbs-usage-accent-soft:rgba(139,92,246,.14);--wbs-usage-theme-rail:linear-gradient(90deg,#4c1d95,#7c3aed 52%,#c4b5fd);--wbs-usage-theme-glow:rgba(139,92,246,.17);--wbs-usage-theme-glow-soft:rgba(139,92,246,.08)}',
+    '.wbs-session-usage-popover[data-usage-slider-style="gemini"]::before{height:3px;background:linear-gradient(90deg,#4c1d95,#7c3aed 52%,#c4b5fd);opacity:.9}',
+    '.wbs-session-usage-popover[data-usage-slider-style="gemini"] .wbs-session-usage-hero-pct{background:linear-gradient(92deg,#6d28d9,#8b5cf6 55%,#c4b5fd);-webkit-background-clip:text;background-clip:text;color:transparent}',
     // Claude：暖陶色、纸感圆角与衬线数字，去掉科技噪点。
     '.wbs-session-usage-popover[data-usage-slider-style="claude"]{--wbs-usage-radius-panel:14px;--wbs-usage-radius-inner:10px;--wbs-usage-accent:#d97757;--wbs-usage-accent-soft:rgba(217,119,87,.14);--wbs-usage-theme-rail:linear-gradient(90deg,#b45309,#d97757 58%,#f4b183);--wbs-usage-theme-tint:rgba(217,119,87,.09);--wbs-usage-theme-glow:rgba(217,119,87,.12);--wbs-usage-theme-glow-soft:rgba(244,177,131,.06)}',
     // Claude 保留能量层与星尘，只把色调压暖；「去掉噪点」不再靠删效果实现。
@@ -30092,7 +30687,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-message-usage-model-head{min-height:26px;padding:0 10px;font-size:10.5px;letter-spacing:.02em;background:color-mix(in srgb,var(--wbs-message-accent) 6%,rgba(15,23,42,.03));color:var(--wbs-message-muted);font-weight:600}',
     '.wbs-message-usage-model-cell{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
     '.wbs-message-usage-model-num{text-align:right;font-size:11.5px;line-height:1.45;font-variant-numeric:tabular-nums}',
-    'html.cb-dark .wbs-message-usage,html[data-theme="dark"] .wbs-message-usage,body[data-vscode-theme-name*="dark" i] .wbs-message-usage{--wbs-message-muted:#a8adb7;--wbs-message-ink:var(--wbs-message-accent);color:#f2f3f5;border-color:color-mix(in srgb,var(--wbs-message-accent) 28%,rgba(255,255,255,.12));background:linear-gradient(135deg,color-mix(in srgb,var(--wbs-message-accent) 12%,transparent),transparent 58%),rgba(32,33,38,.94)}',
+    'html.cb-dark .wbs-message-usage,html[data-theme="dark"] .wbs-message-usage,body[data-vscode-theme-name*="dark" i] .wbs-message-usage{--wbs-message-muted:#a8adb7;--wbs-message-ink:var(--wbs-message-accent);color:#f2f3f5;border-color:color-mix(in srgb,var(--wbs-message-accent) 24%,rgba(255,255,255,.12));background:linear-gradient(135deg,color-mix(in srgb,var(--wbs-message-accent) 8%,transparent),transparent 62%),rgba(32,33,38,.94)}',
     'html.cb-dark .wbs-message-usage-stat-label,html[data-theme="dark"] .wbs-message-usage-stat-label,body[data-vscode-theme-name*="dark" i] .wbs-message-usage-stat-label,html.cb-dark .wbs-message-usage-subhead,html[data-theme="dark"] .wbs-message-usage-subhead,body[data-vscode-theme-name*="dark" i] .wbs-message-usage-subhead,html.cb-dark .wbs-message-usage-model-head,html[data-theme="dark"] .wbs-message-usage-model-head,body[data-vscode-theme-name*="dark" i] .wbs-message-usage-model-head{color:rgba(235,236,240,.66)}',
     'html.cb-dark .wbs-message-usage-session,html[data-theme="dark"] .wbs-message-usage-session,body[data-vscode-theme-name*="dark" i] .wbs-message-usage-session{border-top-color:color-mix(in srgb,var(--wbs-message-accent) 18%,rgba(255,255,255,.08))}',
     'html.cb-dark .wbs-message-usage-models,html[data-theme="dark"] .wbs-message-usage-models,body[data-vscode-theme-name*="dark" i] .wbs-message-usage-models{border-color:color-mix(in srgb,var(--wbs-message-accent) 16%,rgba(255,255,255,.1))}',

@@ -107,3 +107,16 @@ test('恢复会话清除墓碑后可立即重新索引', async () => {
     cleanup(work, search);
   }
 });
+
+// 冷启动契约：daemon 有可能比客户端先起来（CodeDaddy 冷启动要几十秒才暴露原生
+// 会话总线），首次全量索引必然读不到会话列表。start() 会把 started 复位并静默
+// 返回，所以调用方必须补跑，否则索引空到 6 小时定时校正为止。
+test('会话索引首次读完失败会退避补跑，不空等定时校正', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'daemon.js'), 'utf8').replace(/\r\n/g, '\n');
+  assert.match(src, /SESSION_SEARCH_START_DELAYS = \[3000, 5000, 15000, 30000, 60000, 120000\]/, '必须保留递增退避梯度');
+  assert.match(src, /function scheduleSessionSearchStart\(attempt\)/, '必须有补跑调度函数');
+  assert.equal((src.match(/scheduleSessionSearchStart\(attempt \+ 1\)/g) || []).length >= 2, true,
+    '解析成功但 started 未复位、以及抛错两种失败都要补跑');
+  assert.match(src, /scheduleSessionSearchStart\(0\)/, '启动时必须进入调度');
+  assert.doesNotMatch(src, /const sessionSearchStartTimer = setTimeout/, '不能退回一次性定时器');
+});

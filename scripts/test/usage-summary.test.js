@@ -329,9 +329,14 @@ test('标题栏图钉钉住后禁拖动并可调宽', () => {
   assert.match(injectSource, /function toggleUsagePinned\(\) \{[\s\S]{0,140}if \(conversationUsage\.pinned\) unpinUsageDetail\(\);\n\s*else pinUsageDetail\(\);/, '图钉永远不带关闭语义');
   assert.match(injectSource, /function applyUsagePinState\(pinned\)[\s\S]{0,520}pin\.title = pinned \? '取消钉住' : '钉住小窗'/, '钉住后图钉文案要翻转');
   assert.doesNotMatch(injectSource, /function wireUsagePopoverDrag\(popover, handle\) \{\n\s*listen\(handle, 'pointerdown', function \(event\) \{\n\s*if \(conversationUsage\.pinned\) return;/, '钉住只表示常显，仍然可以拖动');
-  assert.match(injectSource, /function wireUsagePopoverResize\(popover, handle\)/, '钉住后可拖左边缘调宽');
+  assert.match(injectSource, /function wireUsagePopoverResize\(popover, handle\)/, '左边缘可拖调宽');
   assert.match(injectSource, /localStorage\.setItem\(USAGE_POPOVER_WIDTH_KEY/, '宽度要落盘');
-  assert.match(injectSource, /\.wbs-session-usage-popover\.is-pinned \.wbs-session-usage-resize\{display:block\}/, '调宽手柄只在钉住时出现');
+  // 新建会话浮层默认悬浮打开（未钉住）：手柄不能只在钉住时出现，否则宽度看起来不可调。
+  assert.match(injectSource, /\.wbs-session-usage-popover:not\(\[hidden\]\) \.wbs-session-usage-resize\{display:block\}/, '浮层打开就要出现调宽手柄，钉住只负责常显');
+  const resize = injectSource.slice(injectSource.indexOf('function wireUsagePopoverResize'),
+    injectSource.indexOf('var USAGE_MODULE_ORDER_KEY'));
+  assert.doesNotMatch(resize, /if \(!conversationUsage\.pinned\) return;/, '调宽不能要求先钉住');
+  assert.match(resize, /if \(!conversationUsage\.pinned\) pinUsageDetail\(\);/, '开始调宽要顺手钉住，松手后不会被悬浮收起逻辑关掉');
   assert.doesNotMatch(injectSource, /\.wbs-session-usage-popover\.is-pinned \.wbs-session-usage-detail-title-row[^']*cursor:default/, '钉住后标题仍显示可拖动光标');
   assert.match(injectSource, /function unpinUsageDetail\(\) \{[\s\S]{0,360}if \(conversationUsage\.openMode === 'hover'\) scheduleHideUsageDetail\(\)/, '取消钉住不直接消失，等指针移开才收起');
 });
@@ -365,7 +370,9 @@ test('胶囊样式五套配色在小窗设置面板里切换并带缩略预览',
   assert.match(injectSource, /if \(rightSpace >= minWidth\) \{[\s\S]{0,140}place\(popRect\.right \+ gap/, '左侧放不下翻右侧');
   assert.match(injectSource, /var box = usageSliderConfigRect\(rect, \{ width: window\.innerWidth, height: window\.innerHeight \}, width, height\);/,
     '落点统一交给 usageSliderConfigRect 算，保证永远不压住小窗');
-  assert.match(injectSource, /data-usage-slider-hide="1"/, '面板里带隐藏项');
+  // 滑条的显示与隐藏在设置「daddy小窗 → 显示内容」里，样式面板不再重复一套入口。
+  assert.doesNotMatch(injectSource, /data-usage-slider-hide/, '主题样式面板不再提供隐藏项');
+  assert.doesNotMatch(injectSource, /wbs-usage-slider-config-item\.is-hidden/, '隐藏项的专用样式一并移除');
   assert.match(injectSource, /key: 'deepseek', name: 'DeepSeek', tag: '深海蓝',[\s\S]{0,120}accent: '#4d6bfe'/, 'DeepSeek 用品牌蓝');
   assert.match(injectSource, /key: 'kimi', name: 'Kimi', tag: '银灰',[\s\S]{0,200}linear-gradient\(90deg,#18181b 0%,#3f3f46/, 'Kimi 用黑色系');
   assert.match(injectSource, /\.wbs-style-swatch\.is-off\{background:repeating-linear-gradient/, '隐藏项用置灰缩略');
@@ -422,6 +429,40 @@ test('样式预览复用正式滑条结构、统一手柄与实时扫光', () =>
   assert.match(injectSource, /box\.left = 12;/, '两侧都没空间时才退回视口最左侧');
 });
 
+test('主题面板行内移除冗余 tag 小字，只留名称与勾选，并带按压/键盘焦点反馈', () => {
+  // 渐变条已经表达颜色，行内再挂「翡翠绿 / 紫色 / 银灰」属于重复的辅助说明文字。
+  assert.doesNotMatch(injectSource, /wbs-usage-slider-item-tag/, '渲染与内联 CSS 不再产出 tag 节点');
+  assert.doesNotMatch(daddyUiCss, /\.wbs-usage-slider-item-tag\b/, '外部 CSS 不再有 tag 样式');
+  // USAGE_SLIDER_THEMES 的 tag 数据字段保留（其它逻辑可能消费），只删渲染。
+  assert.match(injectSource, /tag: '翡翠绿'/, '主题表的 tag 数据字段保留');
+  // 预览行只剩 name + check，结构完整。
+  const start = injectSource.indexOf('var USAGE_SLIDER_THEMES = [');
+  const end = injectSource.indexOf('function renderUsageSliderConfig()');
+  const offsetStart = injectSource.indexOf('var USAGE_SLIDER_KNOB =');
+  const offsetEnd = injectSource.indexOf('// 星尘层', offsetStart);
+  const iconStart = injectSource.indexOf('var USAGE_ICONS = {');
+  const iconEnd = injectSource.indexOf('function buildUsageLauncher(', iconStart);
+  assert.ok(start > 0 && end > start && offsetStart > 0 && offsetEnd > offsetStart && iconStart > 0 && iconEnd > iconStart);
+  const sandbox = {};
+  vm.createContext(sandbox);
+  vm.runInContext([
+    injectSource.slice(offsetStart, offsetEnd),
+    injectSource.slice(iconStart, iconEnd),
+    injectSource.slice(start, end),
+    'this.__preview = usageSliderItemHtml(USAGE_SLIDER_THEMES[1], false);',
+  ].join('\n'), sandbox);
+  const html = sandbox.__preview;
+  assert.ok(html.includes('wbs-usage-slider-item-name'), '行内保留主题名');
+  assert.ok(html.includes('wbs-usage-slider-item-check'), '行内保留勾选');
+  assert.ok(!html.includes('wbs-usage-slider-item-tag'), '行内不再渲染 tag 小字');
+  // 交互反馈：按压态、键盘焦点环与选中态辉光必须存在，且全部走语义强调色 token。
+  assert.match(daddyUiCss, /\.wbs-usage-slider-config \.wbs-usage-slider-config-item:active\s*\{[\s\S]{0,60}transform:\s*scale/, '主题项有按压反馈');
+  assert.match(daddyUiCss, /\.wbs-usage-slider-config \.wbs-usage-slider-config-item:focus-visible\s*\{[\s\S]{0,80}outline:\s*2px solid var\(--wbs-ui-ring\)/, '键盘切换主题有可见焦点环');
+  assert.match(daddyUiCss, /\.wbs-usage-slider-config \.wbs-usage-slider-config-item\.is-active[\s\S]{0,280}box-shadow:[\s\S]{0,140}--wbs-ui-accent/, '选中态有主题色描边与辉光');
+  assert.match(daddyUiCss, /\.wbs-session-usage-popover\.wbs-session-usage-popover::before[\s\S]{0,340}box-shadow:[\s\S]{0,80}--wbs-ui-accent/, '顶部主题光束带辉光');
+  assert.doesNotMatch(daddyUiCss, /\[data-usage-slider-style="[a-z]+"\]\s*\{[\s\S]{0,200}--wbs-usage-accent/, '外部 CSS 仍不写第二份逐主题强调色');
+});
+
 test('本轮与会话统计进入消息末尾卡片，不再走旧的统计行', () => {
   assert.match(injectSource, /turn\.creditKnown = false;[\s\S]{0,80}turn\.credit \+= credit/, '积分按轮累计并记录未知');
   assert.match(injectSource, /turn\.outputTokens \+= output/, '输出 Token 单独累计用于算速度');
@@ -432,7 +473,10 @@ test('本轮与会话统计进入消息末尾卡片，不再走旧的统计行',
   assert.match(injectSource, /usageMessageStat\('耗时', duration > 0 \? formatUsageDuration\(duration\) : '—', prefix \+ '-duration'\)/, '本轮耗时进消息卡');
   assert.match(injectSource, /usageMessageStat\('Token', metrics \? formatUsageTokens\(metrics\.cumulativeTokens\) : '—', 'session-token'\)/, '会话总 Token 进最后一张卡');
   assert.match(injectSource, /usageMessageStat\('耗时', metrics && metrics\.cumulativeDurationMs > 0/, '会话总耗时进最后一张卡');
-  assert.match(injectSource, /metrics\.cumulativeCreditKnown \? formatUsageCredit\(metrics\.cumulativeCredit, true\)/, '会话总积分保留已知口径');
+  // 积分的「已知」口径只有一处实现（usageCreditText），卡片、模型表与会话行共用，
+  // 未知值仍由调用方先判成「—」，不把 ≥ 前缀混进卡片。
+  assert.match(injectSource, /function usageCreditText\(value\) \{\s*return formatUsageCredit\(value, true\);/, '积分已知口径只留一个入口');
+  assert.match(injectSource, /metrics && metrics\.cumulativeCreditKnown \? usageCreditText\(metrics\.cumulativeCredit\)/, '会话总积分保留已知口径');
 });
 
 test('浮层分段渲染函数不得与图表区重名', () => {
@@ -537,9 +581,12 @@ test('调宽后仍可拖动且松手不回跳', () => {
     '残留的 resize 状态要清掉继续拖动，不能直接 return');
   assert.match(resize, /if \(conversationUsage\.interactionKind === 'drag'\) \{\s*if \(conversationUsage\.dragCleanup\) return;/,
     '残留的 drag 状态同样不能永久挡住调宽');
-  // 拖动开始时先收起样式面板：面板挂在 body 上、层级更高，抢到按下就没法拖了。
-  // 收起样式面板统一走 hideUsageSliderConfig（顺带清掉闲置计时器）。
-  assert.match(drag, /hideUsageSliderConfig\(\);/, '按下标题栏时收起样式面板');
+  // 拖动小窗时样式面板跟手重排，不能一拖就消失：面板定位保证不与小窗相交，
+  // 跟手重排不会抢走标题栏的按下。
+  assert.match(drag, /var syncStylePanel = function \(force\)/, '拖动时样式面板跟手重排');
+  assert.match(drag, /syncStylePanel\(true\);/, '按下标题栏先按当前位置摆好面板');
+  assert.match(drag, /syncStylePanel\(false\);/, '拖动过程中跟着小窗走');
+  assert.doesNotMatch(drag, /hideUsageSliderConfig\(\);/, '拖动不再收起样式面板');
   assert.match(injectSource, /var stylePanel = conversationUsage\.sliderConfig;[\s\S]{0,200}stylePanel\.matches\(':hover'\)/,
     '指针停在样式面板上时不自动收起小窗');
   // 拖动/调宽期间关掉背景模糊：换过主题后每帧重算毛玻璃，Windows 上会拖不动。
@@ -769,14 +816,6 @@ test('设置模式不依赖完成按钮，齿轮、Esc 与外部点击均退出�
   assert.equal(sliderConfig.hidden, false, '切换样式不收起面板');
   assert.equal(placement.contextSlider, 'pop', '选样式同时把该滑条放回小窗');
 
-  // 「隐藏」是开关：再点一次就是取消隐藏，不能只写 off 没有回路。
-  sliderConfig.attributes['data-kind'] = 'context';
-  const hideItem = { closest(selector) { return selector === '[data-usage-slider-hide]' ? this : null; } };
-  sliderConfig.listeners.click({ target: hideItem });
-  assert.equal(placement.contextSlider, 'off', '点隐藏把这条滑条关掉');
-  assert.equal(sliderConfig.hidden, false, '点隐藏不收起面板');
-  sliderConfig.listeners.click({ target: hideItem });
-  assert.equal(placement.contextSlider, 'pop', '再点一次取消隐藏');
   // 隐藏态下直接选样式：同样必须恢复显示。
   placement.contextSlider = 'off';
   sliderConfig.listeners.click({ target: styleButton });
@@ -982,7 +1021,9 @@ test('设置模式拖动用幽灵节点，滑条样式带完整预览', () => {
   assert.match(injectSource, /input\.disabled = locked \|\| !!conversationUsage\.configuring/, '设置模式禁用滑条键盘输入');
   assert.match(injectSource, /function usageDistributePercents\(values, percentage\)/, '分类占比按总占比等比拆分');
   assert.match(injectSource, /wbs-session-usage-legend-toggle/, '上下文明细整块可折叠');
-  assert.match(injectSource, /legendCollapsed/, '折叠状态保存在本地');
+  assert.match(injectSource, /legendCollapsed/, '折叠状态保存在内存里');
+  assert.match(injectSource, /legendCollapsed: \(function \(\) \{[\s\S]{0,160}wbs-usage-legend-collapsed/, '启动时读取上次的折叠状态');
+  assert.match(injectSource, /localStorage\.setItem\('wbs-usage-legend-collapsed'/, '折叠状态落盘，切会话与刷新后保持');
   assert.doesNotMatch(injectSource, /usageLegendDetailHtml|data-usage-legend-key|wbs-session-usage-legend-detail/, '不再展开单项明细');
   assert.doesNotMatch(injectSource, /data-usage-settings-jump/, '明细不再提供设置跳转');
 });

@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
+const vm = require('node:vm');
 
 const root = path.join(__dirname, '..', '..');
 const read = (name) => fs.readFileSync(path.join(root, name), 'utf8')
@@ -13,6 +14,160 @@ const read = (name) => fs.readFileSync(path.join(root, name), 'utf8')
 
 const injectSource = read('scripts/inject.js');
 const daddyUiCss = read('scripts/daddy-ui.css');
+
+// 真实执行注入层的滚字实现：只给一个最小 DOM 替身，不复制被测逻辑。
+function createRollSandbox() {
+  // 文本节点替身：逐位滚会往容器里混排「静态字符 + 滚动位」，
+  // 沙箱必须能造文本节点、能按 firstChild / removeChild 清空容器。
+  function makeText(value) {
+    const text = {
+      nodeType: 3,
+      _text: String(value),
+      parentNode: null,
+      get textContent() { return text._text; },
+      set textContent(next) { text._text = String(next); },
+      remove() {
+        const parent = text.parentNode;
+        if (!parent) return;
+        const index = parent.children.indexOf(text);
+        if (index >= 0) parent.children.splice(index, 1);
+        text.parentNode = null;
+      },
+    };
+    return text;
+  }
+  function makeNode(tag) {
+    const node = {
+      nodeType: 1,
+      tagName: String(tag).toUpperCase(),
+      className: '',
+      children: [],
+      parentNode: null,
+      offsetWidth: 0,
+      attrs: Object.create(null),
+      listeners: Object.create(null),
+      get firstElementChild() {
+        return node.children.filter((child) => child.nodeType === 1)[0] || null;
+      },
+      get firstChild() { return node.children[0] || null; },
+      get textContent() {
+        if (node.children.length) return node.children.map((child) => child.textContent).join('');
+        return node._text || '';
+      },
+      set textContent(value) {
+        node.children.length = 0;
+        node._text = value === null || value === undefined ? '' : String(value);
+      },
+      appendChild(child) {
+        if (child.parentNode) child.remove();
+        child.parentNode = node;
+        node.children.push(child);
+        return child;
+      },
+      removeChild(child) {
+        const index = node.children.indexOf(child);
+        if (index >= 0) node.children.splice(index, 1);
+        child.parentNode = null;
+        return child;
+      },
+      insertBefore(child, before) {
+        if (child.parentNode) child.remove();
+        child.parentNode = node;
+        const index = before ? node.children.indexOf(before) : -1;
+        if (index < 0) node.children.push(child);
+        else node.children.splice(index, 0, child);
+        return child;
+      },
+      remove() {
+        const parent = node.parentNode;
+        if (!parent) return;
+        const index = parent.children.indexOf(node);
+        if (index >= 0) parent.children.splice(index, 1);
+        node.parentNode = null;
+      },
+      setAttribute(name, value) { node.attrs[name] = String(value); },
+      getAttribute(name) { return name in node.attrs ? node.attrs[name] : null; },
+      addEventListener(type, handler) {
+        node.listeners[type] = node.listeners[type] || [];
+        node.listeners[type].push(handler);
+      },
+      removeEventListener(type, handler) {
+        node.listeners[type] = (node.listeners[type] || []).filter((item) => item !== handler);
+      },
+      dispatch(type, event) {
+        (node.listeners[type] || []).forEach((handler) => handler(event));
+      },
+      querySelector(selector) { return node.querySelectorAll(selector)[0] || null; },
+      querySelectorAll(selector) {
+        const cls = String(selector).replace(/^\./, '');
+        const found = [];
+        (function walk(parent) {
+          parent.children.forEach((child) => {
+            if (child.nodeType !== 1) return;
+            if (child.classList.contains(cls)) found.push(child);
+            walk(child);
+          });
+        })(node);
+        return found;
+      },
+      classList: {
+        contains: (name) => node.className.split(/\s+/).filter(Boolean).indexOf(name) >= 0,
+        add: (name) => {
+          if (node.classList.contains(name)) return;
+          node.className = (node.className + ' ' + name).trim();
+        },
+        remove: function () {
+          const names = Array.from(arguments);
+          node.className = node.className.split(/\s+/)
+            .filter((item) => item && names.indexOf(item) < 0).join(' ');
+        },
+        toggle: () => {},
+      },
+    };
+    return node;
+  }
+  const documentElement = makeNode('html');
+  const document = {
+    documentElement,
+    createElement: (tag) => makeNode(tag),
+    createTextNode: (value) => makeText(value),
+  };
+  const window = { matchMedia: () => ({ matches: false }) };
+  const start = injectSource.indexOf('function usageMessageSetText(node, value) {');
+  const end = injectSource.indexOf('function patchUsageMessageCard(', start);
+  assert.ok(start > 0 && end > start, '滚字实现必须保持独立边界');
+  const sandbox = {
+    document,
+    window,
+    isFinite,
+    String,
+    Number,
+    el(tag, cls, text) {
+      const created = document.createElement(tag);
+      if (cls) created.className = cls;
+      if (text !== undefined) created.textContent = String(text);
+      return created;
+    },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(
+    injectSource.slice(start, end) +
+      '\nthis.__rollApi = { usageAnimateStatNumber: usageAnimateStatNumber, usagePatchStat: usagePatchStat };',
+    sandbox,
+  );
+  return {
+    document,
+    usageAnimateStatNumber: sandbox.__rollApi.usageAnimateStatNumber,
+    usagePatchStat: sandbox.__rollApi.usagePatchStat,
+    setMotionOff() { documentElement.setAttribute('data-wbs-usage-motion', 'off'); },
+    fireAnimationEnd(wrap) {
+      // 逐位滚时容器里可能有多个滚动位，逐个把动画收尾。
+      wrap.querySelectorAll('.wbs-stat-cell').forEach((cell) => {
+        wrap.dispatch('animationend', { target: cell.querySelector('.wbs-stat-roll-to') });
+      });
+    },
+  };
+}
 
 test('消息完成后立即刷新当前账号积分与限流徽标', () => {
   assert.match(injectSource, /if \(controllerCompleted\) \{\n          \/\/ 本轮消耗已结算[\s\S]{0,220}dispatchEvent\(new Event\('workdaddy:accounts-updated'\)\)/,
@@ -81,17 +236,38 @@ test('消息卡默认只显示本轮，会话指标与模型表只在展开层�
   );
   assert.match(card, /card\.appendChild\(usageMessageStatLine\(turn, metrics, last, 'turn'\)\);/,
     '默认布局只有本轮四项');
-  assert.match(card, /var pop = el\('div', 'wbs-message-usage-pop'\);[\s\S]{0,1600}card\.appendChild\(pop\);/,
+  assert.match(card, /var pop = el\('div', 'wbs-message-usage-pop'\);[\s\S]{0,2400}card\.appendChild\(pop\);/,
     '会话指标与模型表放展开层');
   assert.doesNotMatch(card, /card\.appendChild\(session\);/, '会话区不再直接进卡片流');
   assert.match(daddyUiCss, /\.wbs-message-usage \.wbs-message-usage-pop\s*\{[\s\S]{0,200}position:\s*absolute;/,
     '展开层脱离文档流，出现/消失不改变卡片高度');
+  assert.match(daddyUiCss, /\.wbs-message-usage \.wbs-message-usage-pop\s*\{[\s\S]{0,260}bottom:\s*calc\(100% \+ 8px\);[\s\S]{0,80}top:\s*auto;/,
+    '悬浮层出现在卡片上方，不再盖住下面的正文');
+  assert.doesNotMatch(daddyUiCss, /\.wbs-message-usage \.wbs-message-usage-pop\s*\{[\s\S]{0,200}top:\s*calc\(100% \+ 7px\);/,
+    '旧的「浮在卡片下方」定位已移除，悬浮改到上方');
+  assert.match(daddyUiCss, /\.wbs-message-usage\.is-open \.wbs-message-usage-pop\s*\{[\s\S]{0,200}position:\s*static;/,
+    '钉住（固定）才落到卡片下方的文档流里');
   assert.match(daddyUiCss, /\.wbs-message-usage:hover \.wbs-message-usage-pop,[\s\S]{0,160}opacity:\s*1;/,
     '悬浮（含键盘 focus）才显形');
   assert.match(daddyUiCss, /\.wbs-message-usage \.wbs-message-usage-pop\s*\{[\s\S]{0,900}pointer-events:\s*none;/,
     '只读浮层不吃鼠标，不会互相抢悬浮');
   assert.match(daddyUiCss, /\.wbs-message-usage\.wbs-message-usage\s*\{[\s\S]{0,120}position:\s*relative;/,
     '卡片本身提供定位上下文');
+});
+
+test('悬浮在上、固定在下，会话行与本轮行对齐并撑满卡片', () => {
+  // 1) 悬浮层出现在卡片上方（bottom 定位），固定态才回到下方文档流。
+  assert.match(daddyUiCss, /\.wbs-message-usage \.wbs-message-usage-pop\s*\{[\s\S]{0,260}bottom:\s*calc\(100% \+ 8px\);[\s\S]{0,80}top:\s*auto;/,
+    '悬浮层默认定位在卡片上方');
+  assert.match(daddyUiCss, /\.wbs-message-usage\.is-open \.wbs-message-usage-pop\s*\{[\s\S]{0,260}position:\s*static;/,
+    '固定态脱离绝对定位，回到卡片下方');
+  // 2) 本轮 / 会话两行共用四列 1fr：轮数不再占列，行尾不留空格子。
+  assert.match(daddyUiCss, /\.wbs-message-usage \.wbs-message-usage-line\s*\{[\s\S]{0,200}grid-template-columns:\s*repeat\(4, minmax\(0, 1fr\)\);/,
+    '指标行四列平分宽度，填满卡片');
+  // 3) 固定态水平内边距为 0：浮层回到卡片内容盒（卡片已带内边距），
+  //    再加一层会让会话行相对本轮行多缩进，列就对不齐了。
+  assert.match(daddyUiCss, /\.wbs-message-usage\.is-open \.wbs-message-usage-pop\s*\{[\s\S]{0,400}padding:\s*10px 0 0;/,
+    '固定态不加水平内边距，会话行与本轮行左右对齐');
 });
 
 test('会话一开就出卡：流式轮次有指标、标题叫本轮指标、会话指标可展开', () => {
@@ -120,14 +296,113 @@ test('会话一开就出卡：流式轮次有指标、标题叫本轮指标、�
   assert.match(duration, /turn\.streaming \? Date\.now\(\) : 0/, '流式耗时是已经跑了多久');
   assert.match(injectSource, /'本轮指标'/, '标题是「本轮指标」');
   assert.match(injectSource, /'会话指标'/, '总计区标题是「会话指标」');
-  // 会话指标不再只能靠悬浮：给一枚常驻展开键，点一下留在卡片上。
-  assert.match(injectSource, /function buildUsageMessageMore\(\)[\s\S]{0,520}aria-expanded', 'false'\)/,
-    '卡片右上角有会话指标展开键');
-  assert.match(injectSource, /card\.classList\.toggle\('is-open', open\);/, '点一下在展开与收起之间切换');
+  // 会话指标不再只能靠悬浮：给一枚常驻图钉，点一下固定在卡片下方。
+  assert.match(injectSource, /function buildUsageMessageMore\(pinned\)[\s\S]{0,520}aria-pressed', pinned \? 'true' : 'false'\)/,
+    '卡片右上角有会话指标图钉，初始状态跟着持久化选择走');
+  assert.match(injectSource, /more\.innerHTML = usageIcon\('pin'\);/, '右上角使用图钉图标');
+  assert.match(injectSource, /card\.classList\.toggle\('is-open', next\);/, '点一下在固定与收起之间切换');
   assert.match(daddyUiCss, /\.wbs-message-usage\.is-open \.wbs-message-usage-pop\s*\{[\s\S]{0,120}opacity:\s*1;/,
     '展开状态常显，不再依赖指针悬停');
   assert.match(daddyUiCss, /\.wbs-message-usage\.is-streaming \.wbs-message-usage-dot\s*\{[\s\S]{0,120}animation:/,
     '生成中小圆点呼吸，说明数字仍在变');
+});
+
+test('图钉固定状态跨会话持久化：切换会话重建卡片后仍展开', () => {
+  assert.match(injectSource, /var MESSAGE_USAGE_PINNED_KEY = 'workdaddy\.messageUsagePinned';/, '固定状态有独立存储键');
+  assert.match(injectSource, /localStorage\.getItem\(MESSAGE_USAGE_PINNED_KEY\) === '1'/, '启动时读上次的固定状态');
+  assert.match(injectSource, /function setMessageUsagePinned\(pinned\)[\s\S]{0,220}localStorage\.setItem\(MESSAGE_USAGE_PINNED_KEY/, '切换时写回存储');
+  assert.match(injectSource, /setMessageUsagePinned\(next\);/, '点图钉后立即持久化');
+  assert.match(injectSource, /buildUsageMessageMore\(messageUsagePinned\)/, '重建卡片时把持久化状态交给图钉');
+  assert.match(injectSource, /if \(messageUsagePinned\) card\.classList\.add\('is-open'\);/, '重建卡片时直接展开，不再等悬浮');
+
+  // 真实执行图钉构建与点击：只给最小 DOM 替身和内存 localStorage。
+  const makeClassList = (node) => ({
+    contains: (name) => node.className.split(/\s+/).filter(Boolean).indexOf(name) >= 0,
+    add: (name) => {
+      if (node.classList.contains(name)) return;
+      node.className = (node.className + ' ' + name).trim();
+    },
+    remove: (name) => {
+      node.className = node.className.split(/\s+/).filter((item) => item && item !== name).join(' ');
+    },
+    toggle(name, force) {
+      const on = force === undefined ? !node.classList.contains(name) : !!force;
+      if (on) node.classList.add(name); else node.classList.remove(name);
+      return on;
+    },
+  });
+  const buildApi = (store) => {
+    const card = { className: '', attrs: {} };
+    card.classList = makeClassList(card);
+    card.querySelector = (sel) => (sel === '.wbs-message-usage-more' && card.moreNode ? card.moreNode : null);
+    const makeNode = (tag) => {
+      const node = { tagName: tag, className: '', attrs: {}, listeners: {} };
+      node.classList = makeClassList(node);
+      node.setAttribute = (key, value) => { node.attrs[key] = String(value); };
+      node.getAttribute = (key) => (Object.prototype.hasOwnProperty.call(node.attrs, key) ? node.attrs[key] : null);
+      node.closest = () => card;
+      node.appendChild = () => {};
+      return node;
+    };
+    const start = injectSource.indexOf('var MESSAGE_USAGE_PINNED_KEY');
+    const end = injectSource.indexOf('function setMessageUsageEnabled', start);
+    const builderStart = injectSource.indexOf('function buildUsageMessageMore(');
+    const builderEnd = injectSource.indexOf('function buildUsageMessageCard(', builderStart);
+    assert.ok(start > 0 && end > start && builderStart > 0 && builderEnd > builderStart, '图钉实现必须保持独立边界');
+    const sandbox = {
+      localStorage: {
+        getItem: (key) => (Object.prototype.hasOwnProperty.call(store, key) ? store[key] : null),
+        setItem: (key, value) => { store[key] = String(value); },
+      },
+      el: (tag, cls) => {
+        const node = makeNode(tag);
+        node.className = cls || '';
+        return node;
+      },
+      listen: (node, type, handler) => { node.listeners[type] = handler; },
+      usageIcon: () => '<svg></svg>',
+      String,
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(
+      injectSource.slice(start, end) + '\n' + injectSource.slice(builderStart, builderEnd) +
+        '\nthis.__pinApi = { buildUsageMessageMore, syncUsageMessagePin, getPinned: () => messageUsagePinned };',
+      sandbox,
+    );
+    return { card, api: sandbox.__pinApi };
+  };
+
+  const store = Object.create(null);
+  const first = buildApi(store);
+  const more = first.api.buildUsageMessageMore(false);
+  first.card.moreNode = more;
+  assert.equal(more.attrs['aria-pressed'], 'false', '默认不固定');
+  assert.equal(more.attrs['aria-label'], '固定会话指标', '默认提示固定');
+  more.listeners.click({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(store['workdaddy.messageUsagePinned'], '1', '点一下写入固定');
+  assert.ok(first.card.classList.contains('is-open'), '当前卡片立即展开');
+  assert.equal(more.attrs['aria-pressed'], 'true', '图钉切换为按下');
+  assert.equal(first.api.getPinned(), true, '内存状态同步');
+
+  // 复用节点被挪给别的会话时可能带着旧类：同步函数要按持久化状态纠正。
+  first.card.classList.remove('is-open');
+  first.api.syncUsageMessagePin(first.card);
+  assert.ok(first.card.classList.contains('is-open'), '复用节点会补回展开态');
+
+  // 模拟切到另一个会话：用同一份存储重建，初始就应是展开的。
+  const second = buildApi(store);
+  assert.equal(second.api.getPinned(), true, '新会话读到固定状态');
+  const rebuilt = second.api.buildUsageMessageMore(true);
+  assert.equal(rebuilt.attrs['aria-pressed'], 'true', '重建的图钉是按下态');
+  assert.equal(rebuilt.title, '取消固定', '重建后点一下是取消固定');
+
+  more.listeners.click({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(store['workdaddy.messageUsagePinned'], '0', '再点一下取消固定');
+  assert.equal(more.attrs['aria-pressed'], 'false', '图钉回到未按下');
+  first.card.classList.add('is-open');
+  first.api.syncUsageMessagePin(first.card);
+  assert.equal(first.card.classList.contains('is-open'), false, '取消固定后复用节点不会残留展开态');
+  assert.match(injectSource, /if \(last\) syncUsageMessagePin\(card\);/, '每轮同步都会对齐复用卡片的固定状态');
 });
 
 test('消息卡与「会话指标」的积分跟宿主实时值同步', () => {
@@ -188,11 +463,11 @@ test('每秒刷新只改文本，不换节点，也不在滚动中插卡', () =>
 test('模型表列宽固定且数字右对齐，表头与数据行严格对齐', () => {
   assert.match(daddyUiCss, /\.wbs-message-usage \.wbs-message-usage-model-row\s*\{[\s\S]{0,400}grid-template-columns:\s*18px minmax\(0, 1fr\) 50px 64px 54px;/,
     '固定五列（图标 / 名称 / 倍率 / Token / 积分），避免每行各算各的');
-  assert.match(daddyUiCss, /\.wbs-message-usage \.wbs-message-usage-model-row\s*\{[\s\S]{0,400}padding:\s*5px 10px 6px;/,
+  assert.match(daddyUiCss, /\.wbs-message-usage \.wbs-message-usage-model-row\s*\{[\s\S]{0,400}padding:\s*6px 10px 7px;/,
     '行内上下留白，两行文字不再贴在分隔线上');
   assert.match(daddyUiCss, /\.wbs-message-usage \.wbs-message-usage-model-meta\s*\{[\s\S]{0,120}grid-column:\s*2 \/ -1;/,
-    '夜间折扣角标与倒计时单独一行，横跨名称到积分列');
-  assert.match(injectSource, /var meta = el\('div', 'wbs-message-usage-model-meta'\);[\s\S]{0,400}row\.appendChild\(meta\);/,
+    '调用次数、折扣角标与倒计时单独一行，横跨名称到积分列');
+  assert.match(injectSource, /var meta = el\('div', 'wbs-message-usage-model-meta'\);[\s\S]{0,900}row\.appendChild\(meta\);/,
     '角标与倒计时一起落在 model-meta 里，不再挤进名字格子');
   assert.doesNotMatch(daddyUiCss, /\.wbs-message-usage \.wbs-message-usage-model-row\s*\{[\s\S]{0,200}minmax\(48px, auto\)/,
     '旧的 auto 列会造成行间错位');
@@ -203,20 +478,187 @@ test('模型表列宽固定且数字右对齐，表头与数据行严格对齐',
     '模型名不再省略');
   assert.match(daddyUiCss, /\.wbs-message-usage \.wbs-message-usage-model-title\s*\{[\s\S]{0,200}overflow-wrap:\s*break-word/,
     '超长模型名只在词边界折行，认得出来是哪个模型，也不会被拆成几个字母段');
-  assert.match(injectSource, /\['倍率', 'Token', '积分'\]\.forEach\(function \(label\) \{\n?\s*head\.appendChild\(el\('span', 'wbs-message-usage-model-cell wbs-message-usage-model-num', label\)\);/,
-    '表头数字列与数据列共用同一套对齐类，且不再有「次数」列');
-  assert.doesNotMatch(injectSource, /'次数'/, '次数只用于排序，不再进表');
+  assert.doesNotMatch(injectSource, /head\.appendChild\(el\('span', 'wbs-message-usage-model-cell wbs-message-usage-model-num', '次数'\)\);/,
+    '表头不再单占一列次数');
+  // 轮数在会话小节标题，单模型次数在模型名下方那一行：两处都是「几次」，不占数字列。
+  assert.match(injectSource, /el\('span', 'wbs-message-usage-subhead', '会话指标'\)/, '会话小节标题保留');
+  assert.match(injectSource, /data-wbs-session-rounds/, '会话轮数有小节徽标');
+  assert.match(injectSource, /usageSessionRoundsText\(metrics \? metrics\.cumulativeCalls : 0\)/,
+    '会话轮数来自本会话对话次数');
+  assert.match(injectSource, /usageModelCallsText\(callsCount\)/, '模型行的调用次数挂在名称下方一行');
 });
 
-test('小窗中间不再有黑色调宽块，设置抓手也不再压住内容', () => {
+test('数值刷新改成上下滚字，不放大，且尊重所有动效开关', () => {
+  assert.match(injectSource, /function usageAnimateStatNumber\(node, raw, formatter\)/, '数字刷新助手存在');
+  assert.match(injectSource, /function usageStatRollText\(node, previous, next\)/, '滚字助手存在');
+  assert.match(injectSource, /function usagePatchStat\(node, raw, formatter, known\)/, '数值格统一入口存在');
+  // 三条熔断：全局动效开关 / 低负载 / 系统减弱动态效果，任一命中都直接落最终值。
+  assert.match(injectSource, /data-wbs-usage-motion'\) === 'off'/, '尊重全局动效开关');
+  assert.match(injectSource, /data-wbs-lite'\) === '1'/, '低负载时跳过滚字');
+  assert.match(injectSource, /prefers-reduced-motion: reduce/, '尊重系统减弱动态效果');
+  // 放大脉冲必须彻底消失：类名、关键帧、补间用的 raf 都不再残留。
+  assert.doesNotMatch(injectSource, /usageStatPulse|_wbsStatRaf|_wbsPulseBound/, '不再有放大脉冲与补间残留');
+  assert.doesNotMatch(daddyUiCss, /wbs-stat-pop|wbs-stat-pulse/, 'CSS 里的放大脉冲也一并删除');
+  assert.match(injectSource, /prevText === undefined[\s\S]{0,120}usageMessageSetText\(node, finalText\)/, '首次出现直接落最终值，不滚');
+  assert.match(injectSource, /known === false[\s\S]{0,220}node\._wbsStatText = undefined/, '未知值清掉上一帧读数，不沿旧值乱滚');
+  assert.match(injectSource, /if \(prevText === finalText\) return;/, '文字没变就不写 DOM');
+  assert.match(injectSource, /prevText === '—' \|\| prevText === ''[\s\S]{0,120}usageMessageSetText\(node, finalText\)/, '从空态进入数字不滚破折号');
+  assert.match(daddyUiCss, /\.wbs-stat-roll-from\s*\{[\s\S]{0,240}opacity:\s*0/, '旧数默认透明，动画没跑时不会停在旧数上');
+  // 逐位：动画挂在「位」上而不是整个容器上，否则整串数字会一起滚。
+  assert.match(injectSource, /function usageStatRollCell\(previous, next\)/, '单字滚动位存在');
+  assert.match(injectSource, /function usageStatRollTokens\(text\)/, '文本按数字段 / 非数字段切分');
+  assert.match(injectSource, /usageStatRollNumber\(wrap, before, after\)/, '数字段逐位比较');
+  assert.match(daddyUiCss, /\.wbs-stat-cell\.is-up > \.wbs-stat-roll-to/, '滚动动画只作用在变化的位');
+  assert.doesNotMatch(daddyUiCss, /\.wbs-stat-roll\.is-up/, '容器不再整体加方向类');
+  // 方向统一：只留一套向上滚的关键帧，不再按增减分两套。
+  assert.doesNotMatch(injectSource, /is-down/, '代码里不再有反方向分支');
+  assert.doesNotMatch(daddyUiCss, /is-down/, 'CSS 里也不再有反方向规则');
+  assert.match(injectSource, /var cell = el\('span', 'wbs-stat-cell is-up'\)/, '滚动位一律向上');
+  assert.match(daddyUiCss, /\.wbs-message-usage \.wbs-stat-cell\s*\{[\s\S]{0,120}position:\s*relative/, '每位自成一个定位上下文，旧数叠在它上面');
+});
+
+test('指标行只留四列：轮数与调用次数改成标题徽标，行尾不留空格子', () => {
+  assert.match(injectSource, /function usageSessionRoundsText\(count\)/, '会话轮数有统一文案函数');
+  assert.match(injectSource, /wbsTranslateString\('共 ' \+ n \+ ' 轮', WBS_LANGUAGE\)/, '轮数写成本会话共几轮');
+  assert.match(injectSource, /function usageModelCallsText\(count\)/, '单模型调用次数有统一文案函数');
+  assert.match(injectSource, /wbsTranslateString\('调用 ' \+ n \+ ' 次', WBS_LANGUAGE\)/, '调用次数写成调用几次');
+  assert.match(injectSource, /wbs-message-usage-session-head/, '会话小节有独立标题行');
+  assert.match(injectSource, /data-wbs-session-rounds/, '轮数徽标常驻小节标题右侧');
+  assert.doesNotMatch(injectSource, /usageMessageStat\('次数'/, '指标行不再渲染次数列');
+  assert.doesNotMatch(injectSource, /wbs-message-usage-line-session[\s\S]{0,320}session-calls/, '会话行不再有第五格');
+  assert.match(daddyUiCss, /\.wbs-message-usage \.wbs-message-usage-stat \+ \.wbs-message-usage-stat::before\s*\{/, '四列之间用细竖线分组');
+  assert.match(daddyUiCss, /\.wbs-message-usage \.wbs-message-usage-rounds\s*\{[\s\S]{0,260}border-radius:\s*999px;/, '轮数徽标是轻量胶囊');
+  assert.match(daddyUiCss, /\.wbs-message-usage \.wbs-message-usage-model-calls\s*\{[\s\S]{0,280}border-radius:\s*999px;/, '单模型次数是浅色小徽标');
+});
+
+test('悬浮与钉住：指针桥接、浮层内滚动、非对称时长与状态抬升', () => {
+  // 卡片与浮层之间 8px 空隙由伪元素接住指针，移向浮层时不会闪断。
+  assert.match(daddyUiCss, /\.wbs-message-usage\.wbs-message-usage::after\s*\{[\s\S]{0,180}bottom:\s*100%;[\s\S]{0,60}height:\s*8px;/, '悬浮层与卡片之间有指针桥');
+  // 模型多时浮层内部滚动，不把一屏占满。
+  assert.match(daddyUiCss, /\.wbs-message-usage \.wbs-message-usage-pop\s*\{[\s\S]{0,420}max-height:\s*min\(58vh, 430px\);[\s\S]{0,100}overflow:\s*auto;/, '悬浮层限高并内部滚动');
+  // 入场 160ms 带 50ms 延迟、出场 120ms：扫过列表不连环弹，离开也不拖尾。
+  assert.match(daddyUiCss, /transition:\s*opacity \.12s ease, transform \.12s cubic-bezier\(\.4, 0, 1, 1\), visibility 0s linear \.12s;/, '出场更快');
+  assert.match(daddyUiCss, /transition:\s*opacity \.16s cubic-bezier\(\.16, 1, \.3, 1\) \.05s, transform \.16s cubic-bezier\(\.16, 1, \.3, 1\) \.05s/, '入场稍慢半拍');
+  assert.match(daddyUiCss, /@keyframes wbs-usage-pin-in/, '钉住展开有落地动画');
+  assert.match(daddyUiCss, /\.wbs-message-usage\.wbs-message-usage:hover\s*\{[\s\S]{0,320}box-shadow:/, '悬浮时卡片边框与落影抬一档');
+  assert.match(daddyUiCss, /\.wbs-message-usage\.wbs-message-usage\.is-open\s*\{[\s\S]{0,320}border-color:/, '钉住态边框比悬浮更实');
+  assert.match(daddyUiCss, /\.wbs-message-usage \.wbs-message-usage-more:active svg\s*\{[\s\S]{0,80}scale\(\.82\)/, '按图钉有按压反馈');
+  assert.match(daddyUiCss, /@container \(max-width: 324px\)[\s\S]{0,320}grid-template-columns:\s*repeat\(2, minmax\(0, 1fr\)\)/, '最窄时降成两列两行');
+});
+
+test('滚字动效真的执行：只滚变了的那一位，单位与未变的位不动', () => {
+  const roll = createRollSandbox();
+  const node = roll.document.createElement('strong');
+  node.className = 'wbs-message-usage-stat-value';
+  const fmt = (value) => String(Math.round(value));
+  const cells = () => node.querySelectorAll('.wbs-stat-cell');
+
+  // 首次出现：直接落值，不生成滚层。
+  roll.usageAnimateStatNumber(node, 1200, fmt);
+  assert.equal(node.textContent, '1200');
+  assert.equal(node.querySelector('.wbs-stat-roll'), null, '首次出现不滚');
+
+  // 数值变大，且只有百位的 2 → 3 变了：只该有 1 位在滚，方向 is-up。
+  roll.usageAnimateStatNumber(node, 1300, fmt);
+  const wrap = node.querySelector('.wbs-stat-roll');
+  assert.ok(wrap, '第二次变化生成滚字容器');
+  assert.equal(cells().length, 1, '1200 → 1300 只滚变了的百位，其余三位不动');
+  const only = cells()[0];
+  assert.ok(only.classList.contains('is-up'), '数值变大向上滚');
+  assert.equal(only.querySelector('.wbs-stat-roll-to').textContent, '3');
+  assert.equal(only.querySelector('.wbs-stat-roll-from').textContent, '2');
+
+  // 位数变化（4 位 → 3 位）没法逐位对齐：整串滚一次，方向仍然向上。
+  roll.usageAnimateStatNumber(node, 900, fmt);
+  assert.equal(cells().length, 1, '位数变化时整串作为一个滚动位');
+  assert.ok(cells()[0].classList.contains('is-up'), '数值回落也朝同一个方向（向上）滚，不来回换向');
+  assert.equal(node.querySelectorAll('.wbs-stat-roll-from').length, 1, '连续变化只保留最近一次滚层');
+  assert.equal(cells()[0].querySelector('.wbs-stat-roll-to').textContent, '900');
+
+  // 动画结束：位还在（承载新数），但旧数层与滚动状态类都要摘掉。
+  roll.fireAnimationEnd(wrap);
+  assert.equal(cells()[0].classList.contains('is-up'), false, '动画结束撤掉滚动状态类');
+  assert.equal(node.querySelector('.wbs-stat-roll-from'), null, '动画结束摘掉旧数层');
+  assert.equal(node.textContent, '900');
+
+  // 文字没变：不重建滚层。
+  const before = node.querySelector('.wbs-stat-roll');
+  roll.usageAnimateStatNumber(node, 900, fmt);
+  assert.equal(node.querySelector('.wbs-stat-roll'), before, '同值刷新不动 DOM');
+
+  // 熔断：关掉动效后直接落值，滚层被移除。
+  roll.setMotionOff();
+  roll.usageAnimateStatNumber(node, 1000, fmt);
+  assert.equal(node.querySelector('.wbs-stat-roll'), null, '动效关闭时不留滚字容器');
+  assert.equal(node.textContent, '1000');
+});
+
+test('小数位刷新只滚最后一位，K 与小数点原地不动', () => {
+  const roll = createRollSandbox();
+  const node = roll.document.createElement('strong');
+  node.className = 'wbs-message-usage-stat-value';
+  const kfmt = (value) => (value / 1000).toFixed(1) + 'K';
+
+  roll.usageAnimateStatNumber(node, 240800, kfmt);
+  assert.equal(node.textContent, '240.8K');
+  roll.usageAnimateStatNumber(node, 240900, kfmt);
+
+  const cells = node.querySelectorAll('.wbs-stat-cell');
+  assert.equal(cells.length, 1, '240.8K → 240.9K 只有小数最后一位在滚');
+  assert.equal(cells[0].querySelector('.wbs-stat-roll-to').textContent, '9');
+  assert.equal(cells[0].querySelector('.wbs-stat-roll-from').textContent, '8');
+  roll.fireAnimationEnd(node.querySelector('.wbs-stat-roll'));
+  assert.equal(node.textContent, '240.9K', '单位 K 与小数点始终在文档流里，不参与滚动');
+});
+
+test('带单位的数值：只滚数字段，单位与分隔符保持静态文本', () => {
+  const roll = createRollSandbox();
+  const node = roll.document.createElement('strong');
+  node.className = 'wbs-message-usage-stat-value';
+  const fmt = (value) => value + ' 分';
+
+  roll.usageAnimateStatNumber(node, 1, fmt);
+  roll.usageAnimateStatNumber(node, 2, fmt);
+  const wrap = node.querySelector('.wbs-stat-roll');
+  const cells = node.querySelectorAll('.wbs-stat-cell');
+  assert.equal(cells.length, 1, '1 分 → 2 分 只有数字位在滚');
+  assert.equal(cells[0].querySelector('.wbs-stat-roll-to').textContent, '2');
+  assert.equal(cells[0].querySelector('.wbs-stat-roll-from').textContent, '1');
+  // 单位是容器里的静态文本节点，不参与滚动、也不会被复制进滚动位。
+  const statics = wrap.children.filter((child) => child.nodeType === 3).map((child) => child.textContent).join('');
+  assert.equal(statics, ' 分', '单位「 分」原样留在文档流里');
+  roll.fireAnimationEnd(wrap);
+  assert.equal(node.textContent, '2 分');
+});
+
+test('滚字容器只用纵向位移，样式里没有放大', () => {
+  // 关键帧只允许 translateY 与 opacity：出现 scale 就等于又变回「放大」。
+  const rollIn = daddyUiCss.match(/@keyframes wbs-stat-roll-in \{([\s\S]*?)\n\}/);
+  const rollOut = daddyUiCss.match(/@keyframes wbs-stat-roll-out \{([\s\S]*?)\n\}/);
+  for (const block of [rollIn, rollOut]) {
+    assert.ok(block, '滚字关键帧存在');
+    assert.match(block[1], /translateY\(/, '滚字靠纵向位移');
+    assert.doesNotMatch(block[1], /scale\(/, '滚字不带放大');
+  }
+  // 位移走整行：半截位移会让旧数在裁切边界上留一条边。
+  assert.match(rollIn[1], /translateY\(100%\)/, '新数从下方整整一行处滚进');
+  assert.match(rollOut[1], /translateY\(-100%\)/, '旧数滚出一整行后消失');
+});
+
+test('小窗中间不再有黑色调宽块，设置模式不再渲染模块抓手', () => {
   assert.match(injectSource, /\.wbs-session-usage-resize::after\{[^']*opacity:0;transition:opacity \.15s ease\}/,
     '调宽手柄平时完全隐形');
   assert.match(injectSource, /\.wbs-session-usage-resize:hover::after\{opacity:\.8\}/,
     '只有指针贴到左边缘才亮起细线');
-  assert.match(injectSource, /\.wbs-usage-module-grip\{display:none;position:absolute;left:0;top:50%;transform:translateY\(-50%\)/,
-    '抓手落在左侧预留槽并纵向居中');
-  assert.match(injectSource, /\.is-configuring \[data-usage-module\]\{position:relative;padding-left:18px;/,
-    '模块统一让出 18px 抓手槽，标题不再被盖住');
+  assert.doesNotMatch(injectSource, /wbs-usage-module-grip/, '不再注入模块抓手元素与样式');
+  assert.doesNotMatch(injectSource, /\.is-configuring \[data-usage-module\]\{position:relative;padding-left:18px;/,
+    '模块不再为抓手预留 18px 左槽，标题不被内缩');
+  assert.match(injectSource, /var module = event\.target\.closest\('\[data-usage-module\]'\);/,
+    '设置模式下按下模块任意位置即可开始拖拽排序');
+  assert.match(injectSource, /event\.target\.closest\('button,input,select,textarea,\[role="button"\]'\)/,
+    '可点控件不抢拖拽，保留原本点击行为');
+  assert.match(injectSource, /\.is-configuring \[data-usage-module\]\{[^}]*cursor:grab/,
+    '设置模式下整块模块显示可抓取光标');
   assert.doesNotMatch(injectSource, /\.is-configuring \.wbs-session-usage-hero,\.is-configuring \.wbs-session-usage-model/,
     '旧的 24px 内缩补丁已删除');
 });
@@ -241,8 +683,8 @@ test('整块「图标 + 时间」都能点击，再点固定，固定后再点�
 test('消息卡整块只跟「会话指标」一个开关走，三块不再各自可关', () => {
   assert.doesNotMatch(injectSource, /CARD_MODULE_KEYS|cardModuleEnabled/,
     '本轮/会话/模型三块不再各有开关：拆开会出现「本轮关了、会话还能开」这种自相矛盾的组合');
-  assert.match(injectSource, /if \(last\) head\.appendChild\(buildUsageMessageMore\(\)\);/,
-    '最后一轮带展开键');
+  assert.match(injectSource, /if \(last\) \{[\s\S]{0,160}buildUsageMessageMore\(messageUsagePinned\)/,
+    '最后一轮带展开键，并按持久化状态初始化');
   assert.match(injectSource, /card\.appendChild\(usageMessageStatLine\(turn, metrics, last, 'turn'\)\);/,
     '本轮指标无条件渲染（整卡由会话指标开关控制）');
   assert.match(injectSource, /var models = usageMessageModels\(state\);\n        if \(models\.length\) session\.appendChild\(usageMessageModelTable\(models\)\);/,

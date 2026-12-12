@@ -69,6 +69,48 @@ test('上下文 provider 缺位时仍优先返回带 contextUsage 的完整结�
   assert.ok(providers.contextUsage, '完整 providers 直接命中');
 });
 
+test('空会话没有 contextUsage 时，档位表按模型声明的 supportedContextWindows 展开', () => {
+  // 国际版 5.12.x 新建对话里宿主还没有 contextUsage provider，三档窗口只挂在
+  // 模型目录的 supportedContextWindows 上。只认 contextWindowControl.lengths
+  // 会让滑条退化成「只有一个档位」，空会话因此显示「上下文窗口未知」。
+  const source = slice('function usageNumber(value) {', 'function usageEffortLevels(official) {');
+  const fiber = {
+    memoizedProps: {
+      providers: {
+        model: {
+          options: [{
+            id: 'm-flash',
+            name: 'Flash',
+            supportedContextWindows: [300000, 600000, 1000000],
+            defaultContextLength: 300000,
+            supportsReasoning: true,
+          }],
+          selectedModel: { id: 'm-flash', name: 'Flash', supportsReasoning: true, isThinking: true },
+          onChange() {},
+        },
+      },
+    },
+    return: null,
+  };
+  const node = { __reactFiber$test: fiber };
+  const sandbox = {
+    document: {
+      querySelectorAll(selector) {
+        return selector === '[data-cr-input-toolbar]' ? [node] : [];
+      },
+    },
+    conversationUsage: { domContextWindows: null, domContextWindowsAt: 0, lastEffort: '' },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(source + '\nthis.__official = usageOfficialContext;', sandbox, { filename: 'usage-official.extracted.js' });
+  const official = sandbox.__official();
+  assert.ok(official, '空会话也必须给出官方读数，否则滑条只剩「—」占位');
+  // 沙箱里造出来的数组属于另一个 realm，先拷回本域再比，避免原型不一致的误报。
+  assert.deepEqual(Array.from(official.lengths), [300000, 600000, 1000000], '三档窗口都要进滑条，不能只留当前一档');
+  assert.equal(official.selectedLength, 300000, '当前档位取模型默认窗口');
+  assert.equal(official.limit, 300000, '上下文分母跟着当前窗口走，与官方面板一致');
+});
+
 test('换模型立即作废旧草稿并触发两次重绘', () => {
   assert.match(injectSource, /clearUsageSliderDraft\('context'\);\s*clearUsageSliderDraft\('thinking'\);\s*conversationUsage\.modelSwitchAt = Date\.now\(\);/, '换模型清除上下文档位与思考强度草稿');
   assert.match(injectSource, /conversationUsage\.lastSig = '';\s*var switched = usageSwitchModelTo\(nextModelId\);/, '换模型后强制下一拍重算签名');
@@ -489,3 +531,180 @@ test('模型选择器的字符串窗口值也能解析成 token 上限', () => {
   assert.equal(state.contextLimit, 600000, '600K 必须解析成 600000，不能是 0');
   assert.deepEqual(Array.from(state.supportedContextWindows), ['300K', '600K'], '窗口档位原样带回');
 });
+
+// ── 按模型持久化上下文窗口与思考强度 ──
+// 宿主偏好是会话级的：新建会话、切回旧会话都会回到默认（强度默认「高」）。
+// 用户给某个模型拨过的档位必须记住，并在切模型/进会话时自动写回。
+test('按模型记住窗口与强度：落盘结构、字段清理与档位匹配', () => {
+  const source = slice('var USAGE_MODEL_PREFS_KEY', '// 可见列表 = 官方选项去掉用户删除的');
+  const store = new Map();
+  const sandbox = {
+    usageNumber(value) {
+      const n = Number(value);
+      return isFinite(n) && n > 0 ? n : 0;
+    },
+    localStorage: {
+      getItem(key) { return store.has(key) ? store.get(key) : null; },
+      setItem(key, value) { store.set(key, String(value)); },
+    },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(
+    source + '\nthis.api = { read: readUsageModelPrefs, pref: usageModelPref, remember: rememberUsageModelPref, length: usageModelPrefLength, thinkIndex: usageModelPrefThinkIndex };',
+    sandbox,
+  );
+  const api = sandbox.api;
+  api.remember('m-a', { contextLength: 600000, effort: 'max', thinking: true });
+  api.remember('m-b', { thinking: false });
+  assert.deepEqual(JSON.parse(store.get('wbs-usage-model-prefs-v1')).models['m-a'],
+    { contextLength: 600000, effort: 'max', thinking: true }, '窗口、强度、开关都按模型落盘');
+  assert.equal(api.length('m-a'), 600000, '窗口按模型读取');
+  assert.equal(api.thinkIndex('m-a', [{ value: 'high', label: '高' }, { value: 'max', label: '极致' }]), 1,
+    '记住的档位能在当前模型档位表里定位');
+  assert.equal(api.thinkIndex('m-a', [{ value: 'high', label: '高' }]), -1,
+    '模型不再支持该档位时不硬塞');
+  assert.equal(api.thinkIndex('m-b', [{ value: 'off', label: '无' }, { value: 'high', label: '高' }]), 0,
+    '关掉思考的偏好映射到「无」');
+  api.remember('m-a', { effort: '' });
+  assert.equal(api.pref('m-a').effort, undefined, '空串清掉强度');
+  assert.equal(api.length('m-a'), 600000, '清强度不影响窗口');
+  api.remember('m-a', { contextLength: 0 });
+  assert.equal(api.pref('m-a').contextLength, undefined, '0 清掉窗口');
+});
+
+function alignSandbox(pref, live, prefModelId = 'm-a') {
+  const source = slice('function usageModelPrefAlign(official) {', '// 变更签名：流式期间');
+  const calls = [];
+  const drafts = [];
+  const conversationUsage = { surfaceId: 's1', configuring: false, draggingSlider: '', modelSwitchAt: 0 };
+  const sandbox = {
+    conversationUsage,
+    usageNumber(value) {
+      const n = Number(value);
+      return isFinite(n) && n >= 0 ? n : 0;
+    },
+    usageHostStreaming() { return false; },
+    usageModelPref(id) { return String(id) === String(prefModelId) ? pref : null; },
+    usageThinkStops() {
+      if (pref && pref.thinking === false) {
+        return { stops: [{ value: 'off', label: '无' }, { value: 'high', label: '高' }], locked: false };
+      }
+      return { stops: [{ value: 'high', label: '高' }, { value: 'max', label: '极致' }], locked: false };
+    },
+    usageThinkIndex(official, stops) {
+      for (let i = 0; i < stops.length; i++) if (stops[i].value === official.effort) return i;
+      return stops.length - 1;
+    },
+    usageModelPrefThinkIndex(modelId, stops) {
+      if (!pref) return -1;
+      if (pref.thinking === false) {
+        for (let i = 0; i < stops.length; i++) if (stops[i].value === 'off') return i;
+        return -1;
+      }
+      const effort = String(pref.effort || '');
+      if (!effort) return -1;
+      for (let i = 0; i < stops.length; i++) if (stops[i].value === effort) return i;
+      return -1;
+    },
+    setUsageSliderDraft(kind, value) { drafts.push([kind, value]); },
+    usageWindowLabel(value) { return Math.round(value / 1000) + 'K'; },
+    usageOfficialContext() { return live; },
+    syncUsageOfficialViews(delay) { calls.push(['sync', delay]); },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(source + '\nthis.align = usageModelPrefAlign;', sandbox);
+  return { align: sandbox.align, calls, drafts, conversationUsage };
+}
+
+function prefsLive(overrides = {}) {
+  const calls = [];
+  const live = Object.assign({
+    modelId: 'm-a',
+    lengths: [300000, 600000],
+    selectedLength: 300000,
+    efforts: ['high', 'max'],
+    isThinking: true,
+    effort: 'high',
+    canDisableThinking: true,
+    onContextWindow(length) { calls.push(['context', length]); },
+    onEffort(level) { calls.push(['effort', level]); },
+    onThinking(on) { calls.push(['thinking', on]); },
+  }, overrides);
+  live.calls = calls;
+  return live;
+}
+
+test('会话或模型变化后按模型自动对齐窗口与强度，同一会话只写一次', () => {
+  const live = prefsLive();
+  const box = alignSandbox({ contextLength: 600000, effort: 'max', thinking: true }, live);
+  box.align(live);
+  assert.deepEqual(live.calls, [['context', 600000], ['effort', 'max']],
+    '窗口与强度各补写一次，顺序与滑条一致');
+  assert.deepEqual(box.drafts, [['context', 600000], ['thinking', 'max']],
+    '写回前先落本地草稿，宿主回包期间滑条不回跳');
+  assert.deepEqual(box.calls.filter((c) => c[0] === 'sync'), [['sync', 300], ['sync', 900]],
+    '补两拍重绘，宿主异步落盘后能刷新');
+  assert.equal(box.conversationUsage.officialCacheAt, 0, '作废官方读数缓存');
+  live.calls.length = 0;
+  box.align(live);
+  assert.deepEqual(live.calls, [], '同一会话不重复写宿主');
+  box.conversationUsage.surfaceId = 's2';
+  box.align(live);
+  assert.deepEqual(live.calls, [['context', 600000], ['effort', 'max']],
+    '新会话重新对齐，用户不用每开一个会话重拨');
+});
+
+test('按模型对齐只写模型支持的档位，关掉思考的偏好也能恢复', () => {
+  const unsupported = prefsLive({ lengths: [300000], selectedLength: 300000 });
+  const boxA = alignSandbox({ contextLength: 960000, effort: 'max', thinking: true }, unsupported);
+  boxA.align(unsupported);
+  assert.deepEqual(unsupported.calls.filter((c) => c[0] === 'context'), [],
+    '档位表里没有 960K 时不硬写');
+  const offLive = prefsLive();
+  const boxB = alignSandbox({ thinking: false }, offLive);
+  boxB.align(offLive);
+  assert.deepEqual(offLive.calls, [['thinking', false]], '记住「关掉思考」时按开关写回');
+  const other = prefsLive({ modelId: 'm-other' });
+  const boxC = alignSandbox({ contextLength: 600000 }, other);
+  boxC.align(other);
+  assert.deepEqual(other.calls, [], '别的模型没有记忆就不写');
+});
+
+test('换模型时带上该模型记住的思考强度', () => {
+  const source = slice('function usageSwitchModelTo(nextId) {', '// 同一会话内观察到的模型变化记一次使用');
+  const changes = [];
+  const sandbox = {
+    conversationUsage: { modelOfficial: null },
+    usageProviderBridge() {
+      return {
+        model: {
+          selectedModel: { id: 'm-old', reasoningEffort: 'high', isThinking: true },
+          options: [
+            { id: 'm-old', supportsReasoning: true },
+            { id: 'm-new', supportsReasoning: true, supportedEfforts: ['low', 'max'], canDisableThinking: true },
+          ],
+          onChange(next) { changes.push(next); },
+        },
+      };
+    },
+    usageModelPref(id) { return id === 'm-new' ? { effort: 'max', thinking: true } : null; },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(source + '\nthis.switchTo = usageSwitchModelTo;', sandbox);
+  assert.equal(sandbox.switchTo('m-new'), true);
+  assert.deepEqual(JSON.parse(JSON.stringify(changes[0])),
+    { id: 'm-new', isThinking: true, reasoningEffort: 'max' },
+    '切到新模型时直接用记住的最高档，不落到宿主默认');
+});
+
+test('窗口与强度的按模型持久化接入提交、渲染与对齐', () => {
+  assert.match(injectSource, /var USAGE_MODEL_PREFS_KEY = 'wbs-usage-model-prefs-v1';/, '按模型持久化使用独立存储键');
+  assert.match(injectSource, /rememberUsageModelPref\(official\.modelId, \{ contextLength: length \}\);/, '拖动上下文后按模型落盘');
+  assert.match(injectSource, /rememberUsageModelPref\(official\.modelId, \{ thinking: true, effort: stop\.value \}\);/, '拖动思考强度后按模型落盘');
+  assert.match(injectSource, /var prefIndex = lengths\.indexOf\(usageModelPrefLength\(official && official\.modelId\)\);/, '宿主值未知时显示记住的窗口');
+  assert.match(injectSource, /var prefStop = usageModelPrefThinkIndex\(official\.modelId, stops\);/, '宿主值未知时显示记住的强度');
+  assert.match(injectSource, /usageModelPrefAlign\(metrics\.official\);[\s\S]{0,160}renderUsageOverlaySections\(state\);/, '分区渲染前先按模型对齐宿主');
+  assert.match(injectSource, /var savedPref = usageModelPref\(nextIdText\);/, '换模型时读取目标模型的记忆');
+  assert.match(injectSource, /ledger\.scope !== scope/, '对齐按会话与模型分别记账，切会话会重新对齐');
+});
+

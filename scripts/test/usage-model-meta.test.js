@@ -39,7 +39,7 @@ function loadMeta() {
   vm.createContext(sandbox);
   vm.runInContext(
     injectSource.slice(start, end) + '\nthis.__api = {' +
-      'usageDiscountState, usageCountdownText, usageReferenceRate, usageModelRowInfo, usageMessageModels,' +
+      'usageDiscountState, usageClockText, usageDiscountFlip, usageReferenceRate, usageModelRowInfo, usageMessageModels,' +
       'usageFiniteRate, usageRateFromObject, usageModelRateText, usageScanOfficialModelMeta, usageNormalizeModelName,' +
       'usageIconMarkup, usageIconFromOption, usageModelIconHtml, usageOptionIcon, usageOptionById};' +
       'this.__usage = conversationUsage;' +
@@ -71,7 +71,7 @@ test('倍率只当倍率用：0–100 之间才算，token 数与余额不会被
   assert.equal(api.usageRateFromObject({ name: 'x', tokens: 999 }, 0), null);
 });
 
-test('DeepSeek 夜间折扣：工作日高峰原价，其余 5 折并给出翻转倒计时', () => {
+test('DeepSeek 夜间折扣：工作日高峰原价，其余 5 折并给出翻转时刻', () => {
   const peak = api.usageDiscountState('deepseek-v4-flash', 'DeepSeek-V4.1-Flash', thursdayAt(10, 0));
   assert.equal(peak.active, false, '工作日 10:00 是原价时段');
   assert.equal(peak.ratio, 0.5, '非高峰按 5 折');
@@ -86,6 +86,31 @@ test('DeepSeek 夜间折扣：工作日高峰原价，其余 5 折并给出翻�
   assert.ok(night.until - thursdayAt(22, 30) > 10 * 3600000, '要一直折扣到下一个工作日 09:00');
 });
 
+test('周末的翻面点在周一 09:00：不能编一个「现在 + 24 小时」', () => {
+  // 真实故障：周六 09:02 卡片写着「还有 23 小时 59 分 结束」，而且一分钟都不减。
+  // 根因是旧探测只往前看 25 小时，探不到周一 09:00（差 47 小时 58 分）就退回
+  // 「现在 + 24 小时」，而这个假时刻每分钟重算一次，倒计时于是永远停在 23:59。
+  const saturday = new Date(2026, 11, 12, 9, 2, 0).getTime();
+  const state = api.usageDiscountState('deepseek-v4.1-flash', 'DeepSeek-V4.1-Flash', saturday);
+  assert.equal(state.active, true, '官方口径：周末全天按 5 折扣费');
+  const until = new Date(state.until);
+  assert.equal(until.getDay(), 1, '翻面点是周一');
+  assert.equal(until.getHours(), 9, '09:00 进入原价');
+  assert.equal(until.getMinutes(), 0);
+  const hours = (state.until - saturday) / 3600000;
+  assert.ok(hours > 47 && hours < 49, `跨周末要算到 47 小时 58 分，实际 ${hours.toFixed(2)} 小时`);
+  assert.equal(api.usageClockText(state.until, saturday), '后天 09:00', '界面直接写钟点（周六看周一是后天）');
+});
+
+test('起止时刻写成钟点：今天 / 明天 / 后天 / 周X', () => {
+  const base = new Date(2026, 11, 12, 9, 2, 0).getTime(); // 周六
+  assert.equal(api.usageClockText(new Date(2026, 11, 12, 12, 0).getTime(), base), '今天 12:00');
+  assert.equal(api.usageClockText(new Date(2026, 11, 13, 8, 0).getTime(), base), '明天 08:00');
+  assert.equal(api.usageClockText(new Date(2026, 11, 14, 9, 0).getTime(), base), '后天 09:00');
+  assert.equal(api.usageClockText(new Date(2026, 11, 15, 9, 0).getTime(), base), '周二 09:00');
+  assert.equal(api.usageClockText(new Date(2026, 11, 15, 9, 5).getTime(), base), '周二 09:05', '分钟补零');
+});
+
 test('GLM 夜间折扣：23:00–08:00，比例未知时绝不编造折后倍率', () => {
   const late = api.usageDiscountState('glm-5.2', 'GLM-5.2', thursdayAt(23, 30));
   assert.equal(late.active, true, '23:00 之后进入夜间折扣');
@@ -97,32 +122,38 @@ test('GLM 夜间折扣：23:00–08:00，比例未知时绝不编造折后倍率
   assert.equal(new Date(noon.until).getHours(), 23, '23:00 开始折扣');
 });
 
-test('倒计时用中文可读口径，分钟以下不出现 0 分钟', () => {
-  assert.equal(api.usageCountdownText(30 * 1000), '不到 1 分钟');
-  assert.equal(api.usageCountdownText(14 * 60000), '14 分钟');
-  assert.equal(api.usageCountdownText(2 * 3600000), '2 小时');
-  assert.equal(api.usageCountdownText(2 * 3600000 + 14 * 60000), '2 小时 14 分');
-  assert.equal(api.usageCountdownText(50 * 3600000), '2 天');
+test('折扣窗口最多看 8 天，探不到边界就不给时刻（绝不编 24 小时）', () => {
+  const always = { key: 'always', test: /always/, ratio: 0.5, window() { return { active: true, ratio: 0.5 }; } };
+  assert.equal(api.usageDiscountFlip(always, new Date(2026, 11, 12, 9, 2, 0)), 0,
+    '永远在折扣里的规则没有翻转点，返回 0 让界面直说「折扣中」');
+  const deepseek = { key: 'deepseek', test: /deepseek/, ratio: 0.5, window(date) {
+    const day = date.getDay();
+    const hour = date.getHours() + date.getMinutes() / 60;
+    const peak = day >= 1 && day <= 5 && ((hour >= 9 && hour < 12) || (hour >= 14 && hour < 18));
+    return { active: !peak, ratio: 0.5 };
+  } };
+  const saturday = new Date(2026, 11, 12, 9, 2, 0);
+  assert.equal(api.usageDiscountFlip(deepseek, saturday), new Date(2026, 11, 14, 9, 0, 0).getTime(),
+    '周六的下一处翻转点是周一 09:00，必须逐分钟收敛到确切那一分钟');
 });
 
-test('折扣期倍率按折后价显示，非折扣期保持原价并标注进入时间', () => {
+test('折扣期倍率按折后价显示，非折扣期保持原价并标注进入时刻', () => {
   {
     setNow(thursdayAt(13, 0));
     const active = api.usageModelRowInfo({ modelId: 'deepseek-v4-flash', modelName: 'DeepSeek-V4.1-Flash' });
     assert.equal(active.originalRate, 0.06, '原价来自参考表（读不到官方字段时）');
     assert.equal(active.rate, 0.03, '折扣期按 5 折算');
     assert.equal(active.tag, '夜间折扣');
-    assert.match(active.note, /已按 50% 计价/);
-    assert.match(active.note, /结束/);
+    assert.equal(active.note, '已按 50% 计价，今天 14:00 结束', '结束时刻是钟点，不是倒计时');
 
     setNow(thursdayAt(10, 0));
     const idle = api.usageModelRowInfo({ modelId: 'deepseek-v4-flash', modelName: 'DeepSeek-V4.1-Flash' });
     assert.equal(idle.rate, 0.06, '原价时段不折叠');
-    assert.match(idle.note, /后进入 50% 折扣/);
+    assert.equal(idle.note, '预计 今天 12:00 起 50% 折扣', '进入时刻同样写钟点');
   }
 });
 
-test('模型表按真实对话次数排序，但次数本身不上表', () => {
+test('模型表按真实对话次数排序，调用次数挂在模型名下方一行', () => {
   const models = api.usageMessageModels({
     models: [
       { modelId: 'a', modelName: 'A', calls: 2, tokens: 900 },
@@ -131,9 +162,13 @@ test('模型表按真实对话次数排序，但次数本身不上表', () => {
     ],
   });
   assert.deepEqual(models.map((item) => item.modelId), ['b', 'c', 'a'], '用得最多的排最前');
-  assert.match(injectSource, /\['倍率', 'Token', '积分'\]\.forEach/, '表头只有倍率/Token/积分');
   assert.doesNotMatch(injectSource.slice(injectSource.indexOf('function usageMessageModelTable('),
-    injectSource.indexOf('function buildUsageMessageCard(')), /'次数'/, '表里不再出现「次数」列');
+    injectSource.indexOf('function buildUsageMessageCard(')), /'次数'/, '表头不再单占一列次数');
+  assert.match(injectSource, /var callsCount = usageNumber\(item\.calls\);[\s\S]{0,1400}usageModelCallsText\(callsCount\)/,
+    '数据行调用次数走统一的文案函数');
+  assert.match(injectSource, /wbs-message-usage-model-calls/, '调用次数有自己的徽标样式');
+  assert.match(daddyUiCss, /\.wbs-message-usage \.wbs-message-usage-model-calls\s*\{[\s\S]{0,240}border-radius:\s*999px;/,
+    '调用次数是浅色小徽标，不和倍率列混在一起');
 });
 
 test('模型名完整显示，表头与数据行共用固定列宽', () => {

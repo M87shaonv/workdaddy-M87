@@ -42,6 +42,8 @@ test('小窗 / 消息卡 / 下拉 / 主题面板的核心文案都有英文', ()
     ['免费', 'Free'],
     ['本轮指标', 'This turn'],
     ['会话指标', 'Session metrics'],
+    ['共 3 轮', '3 rounds'],
+    ['调用 3 次', '3 calls'],
     ['模型选择', 'Model picker'],
     ['显示内容', 'Visible modules'],
     ['全部隐藏', 'All hidden'],
@@ -56,12 +58,15 @@ test('小窗 / 消息卡 / 下拉 / 主题面板的核心文案都有英文', ()
   assert.doesNotMatch(en('夜间折扣'), /[\u4e00-\u9fff]/, '折扣角标不能留中文');
 });
 
-test('模板占位整句翻译：已用 / 折扣倒计时 / 隐藏提示', () => {
+test('模板占位整句翻译：已用 / 折扣起止时刻 / 隐藏提示', () => {
   assert.equal(en('已用 215.4K / 300.0K'), 'Used 215.4K / 300.0K', '分母跟着数字一起翻');
   assert.equal(en('已用 215.4K'), 'Used 215.4K');
-  assert.equal(en('已按 50% 计价，还有 1 小时 51 分 结束'), 'Billed at 50% · ends in 1 hr 51 min');
-  assert.equal(en('预计 2 小时 8 分后进入 50% 折扣'), '50% off in about 2 hr 8 min');
-  assert.equal(en('预计 不到 1 分钟后进入折扣时段'), 'Off-peak starts in about under 1 min');
+  // 英文界面里 usageClockText 已经吐英文（Today 12:00），这里验证整句模板接住它。
+  assert.equal(en('已按 50% 计价，Today 12:00 结束'), 'Billed at 50% · ends Today 12:00',
+    '结束时刻是钟点，不是「还有 X」');
+  assert.equal(en('预计 Tomorrow 09:00 起 50% 折扣'), '50% off from Tomorrow 09:00');
+  assert.equal(en('折扣中，Tomorrow 08:00 结束'), 'Off-peak · ends Tomorrow 08:00');
+  assert.equal(en('预计 In 2 days 09:00 起 50% 折扣'), '50% off from In 2 days 09:00', '跨周末的时刻也不留中文');
   assert.equal(en('原价 ×0.11，折扣期按 ×0.06 计价'), 'Base ×0.11; billed at ×0.06 now');
   assert.equal(en('点击隐藏：上下文占用'), 'Hide: Context usage');
 });
@@ -70,7 +75,8 @@ test('占位里的时长片段换成英文单位，不出现「1 hour51 min」',
   assert.equal(en('1 时 15 分'), '1 hr 15 min', '卡片耗时是「时/分」拼出来的');
   assert.equal(en('6 分 39 秒'), '6 min 39 s');
   assert.equal(en('1 小时 51 分'), '1 hr 51 min');
-  const translated = en('还有 1 小时 51 分 结束');
+  const translated = en('已按 50% 计价，1 小时 51 分 结束');
+  assert.equal(translated, 'Billed at 50% · ends 1 hr 51 min', '占位里的时长按单位换算');
   assert.doesNotMatch(translated, /[小时分]/, '时长不能留中文单位');
   assert.doesNotMatch(translated, /hour\d/, '数字与单位之间不能粘连');
 });
@@ -109,11 +115,14 @@ test('i18n 扫描覆盖面板之外的注入层根节点，并观察整个 body'
   assert.match(injectSource, /'aria-valuetext'/, '滑条的 aria-valuetext 也要翻译');
 });
 
-test('倒计时文案以字面量开头，翻译器才找得到 key', () => {
-  assert.match(injectSource, /note = '预计 ' \+ usageCountdownText/,
+test('折扣时刻文案以字面量开头，翻译器才找得到 key', () => {
+  assert.match(injectSource, /note = '预计 ' \+ clockText/,
     '以 {time} 开头的模板永远匹配不到，必须先写「预计」');
-  assert.doesNotMatch(injectSource, /note = usageCountdownText\(discount\.until - Date\.now\(\)\) \+ '后进入'/,
-    '旧的「时间开头」写法已移除');
+  assert.doesNotMatch(injectSource, /note = clockText \+ ' 起/,
+    '旧的「时刻开头」写法已移除');
+  // 折扣文案只能是钟点，不能再回到「还有 X 小时」这种算不准的倒计时。
+  assert.doesNotMatch(injectSource, /'还有 ' \+ usageCountdownText/,
+    '倒计时不再是折扣时段的唯一出口');
 });
 
 test('英文图例允许折行，240px 小窗里不出现「Connectors an…」', () => {

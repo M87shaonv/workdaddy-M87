@@ -52,6 +52,15 @@ const DOMAIN_WB_AI = /https?:\/\/(?:[^/]+\.)?workbuddy\.ai(?:\/|$)/i;
 const DOMAIN_WB_CN = /https?:\/\/(?:[^/]+\.)?workbuddy\.cn(?:\/|$)/i;
 const DOMAIN_CB_CN = /https?:\/\/(?:[^/]+\.)?codebuddy\.cn(?:\/|$)/i;
 const DOMAIN_CB_AI = /https?:\/\/(?:[^/]+\.)?codebuddy\.ai(?:\/|$)/i;
+// 标题兜底（仅在 profile 已绑定 CDP 端口、且页面没有路径 / 域名强信号时使用）：
+// 两个 WorkBuddy 产品的页面标题分别是「WorkBuddy AI」与「WorkBuddy」，必须互斥。
+// 旧兜底 /^WorkBuddy(?:\s|$)/ 的后半段会吃掉「WorkBuddy AI」，于是 AI profile 认领
+// CN 的页面：真机表现是 CN 占着 9222 时国际版启动器绑到别人的客户端，还把对方端口
+// 写进自己的 cdp-port.json，注入层随后以「不属于可信注入目标」拒绝，国际版整个起不来。
+// CN 的 Windows 通用目录名仍可能被 AI 预览版共用，所以只在这一层按标题区分。
+const TITLE_WB_CN = /^WorkBuddy(?!\s*AI)(?:\s|$)/i;
+const TITLE_WB_AI = /^WorkBuddy\s*AI(?:\s|$)/i;
+const TITLE_CLAIMS = { 'workbuddy-cn': TITLE_WB_CN, 'workbuddy-ai': TITLE_WB_AI };
 
 /**
  * 依据目标页 URL / 标题判定它属于哪个 client profile。
@@ -172,7 +181,11 @@ function isTargetForProfile(target, profile) {
   // WorkBuddy 家族无强信号（罕见）：
   //   - 已绑定 profile（WBSWITCH_PROFILE 固定了 CDP 端口）：标题兜底可以接受；
   //   - 未绑定（旧式 CN daemon 扫描多端口）：禁止裸标题匹配，避免误连兄弟客户端。
-  if (process.env.WBSWITCH_PROFILE && /^WorkBuddy(?:\s|$)/i.test(title)) return true;
+  // 每条标题规则只认自己产品的标题，互斥关系写在 TITLE_CLAIMS。
+  if (process.env.WBSWITCH_PROFILE) {
+    const claim = TITLE_CLAIMS[profile.id];
+    if (claim && claim.test(String(title || ''))) return true;
+  }
   return false;
 }
 

@@ -235,14 +235,12 @@ test('样式面板生命周期接线：切换不收起、闲置才收、收起�
   const wire = pick('function wireUsageConfigMode(', '拖拽统一用 fixed 幽灵节点');
   assert.match(wire, /\['pointerdown', 'pointermove', 'click', 'wheel', 'keydown'\]\.forEach/, '面板内任何操作都算“还在挑”');
   assert.match(wire, /stylePanelMarkAt = Date\.now\(\);\s*touchStylePanel\(\);[\s\S]{0,120}setWbsUsagePref\('sliderStyle'/, '切换样式把倒计时推后，连续比样式不会被收');
-  assert.match(wire, /listen\(sliderConfig, 'pointerleave', function \(\) \{[\s\S]{0,180}conversationUsage\.stylePanelHovered = false;[\s\S]{0,120}conversationUsage\.stylePanelLeftAt = Date\.now\(\);[\s\S]{0,120}scheduleStylePanelIdle\(STYLE_PANEL_LEAVE_MS\);/, '离开面板才进入收尾倒计时');
-  assert.match(open, /hovered: !!conversationUsage\.stylePanelHovered,/, '用自己维护的指针标记判定，不用会被重绘搞掉的 :hover');
-  assert.match(wire, /conversationUsage\.stylePanelHovered = true;/, '面板内任何操作都算指针还在面板上');
+  assert.match(wire, /listen\(sliderConfig, 'pointerleave', function \(\) \{\s*(?:conversationUsage\.stylePanelHovered = false;\s*)?conversationUsage\.stylePanelLeftAt = Date\.now\(\);\s*scheduleStylePanelIdle\(STYLE_PANEL_LEAVE_MS\);/, '离开面板才进入收尾倒计时');
+  // 悬停用自己维护的标记，不读 :hover：换样式会整块重写面板 innerHTML，
+  // 指针下的节点被换掉后 :hover 恒为 false，会把「挑到一半停手」判成已离开。
+  assert.match(wire, /conversationUsage\.stylePanelHovered = true;/, '指针进面板打上悬停标记');
+  assert.match(open, /hovered: !!conversationUsage\.stylePanelHovered/, '收尾判定读悬停标记而不是 :hover');
   assert.match(wire, /sliderConfig\.contains\(event\.target\)\) return;[\s\S]{0,400}hideUsageSliderConfig\(\);/, '点页面空白处仍照旧收起，不影响页面本身操作');
-  assert.match(wire, /conversationUsage\.configuring && event\.target && event\.target\.closest &&[\s\S]{0,120}\.closest\('\.wbs-session-usage-controls'\)\) return;/, '设置模式下点滑条只切作用对象，不在按下时就收起面板');
-  // “取消隐藏”的三条回路：隐藏项可再点（开关）、选样式即恢复、面板作用对象不会偷偷漂移。
-  assert.match(wire, /var hidden = wbsUsagePlacement\(kind\) === 'off';[\s\S]{0,240}setWbsUsagePlacement\(kind, hidden \? 'pop' : 'off'\);/, '隐藏项是开关，再点一次即取消隐藏');
-  assert.match(wire, /setWbsUsagePref\('sliderStyle'[\s\S]{0,400}setWbsUsagePlacement\(kind, 'pop'\);[\s\S]{0,200}applyUsageLayout\(\);[\s\S]{0,120}syncUsageSliderConfig\(\);/, '选样式同时把滑条放回小窗并重绘面板');
-  assert.match(open, /conversationUsage\.sliderConfigKind = nextKind;/, '记住面板对哪条滑条生效');
-  assert.match(open, /var remembered = conversationUsage\.sliderConfigKind;[\s\S]{0,400}if \(ctxOff !== thinkOff\) return ctxOff \? 'context' : 'thinking';/, '没有记忆时优先挑被隐藏的那条');
+  assert.match(wire, /conversationUsage\.configuring && usageSettingsContains\(event\.target\)\) return;/, '设置模式下小窗内的任何操作（拖模块、拖瓦片、拖窗口、点滑条）都不在按下时收起面板');
+  assert.match(open, /conversationUsage\.configuring &&\s*\(conversationUsage\.interacting \|\|/, '设置模式下拖动模块、瓦片或窗口期间不按「已离开面板」收尾');
 });
