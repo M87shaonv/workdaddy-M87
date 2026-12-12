@@ -13,6 +13,7 @@ const test = require('node:test');
 
 const boundary = require('../windows-process-boundary.js');
 const targetFile = require('../workbuddy-target.js');
+const { PROFILES } = require('../profiles.js');
 
 const STUB = 'E:\\WorkBuddy\\WorkBuddy.exe';
 const APP = 'E:\\WorkBuddy\\versions\\5.13.0\\WorkBuddy-app.exe';
@@ -135,4 +136,106 @@ test('daemon 的解析路径接入自愈，环境变量显式覆盖仍然失败�
   // 显式指定的二进制是管理员的明确意图，不能静默改写。
   assert.ok(daemon.includes('if (runningBin && !sameWindowsInstall(runningBin, envBin))'));
   assert.ok(daemon.includes('WBSWITCH_WORKBUDDY_BIN 不是可验证的当前 profile 主程序；登录信息未修改'));
+});
+
+// 同一台机器可能同时装国内版与国际版。国际版预览包复用 WorkBuddy-app.exe 进程名，
+// 只按名字枚举会把国际版实体进程认成本产品的运行安装：随后路径自愈会把本产品的
+// workbuddy-target.json 改写成国际版目录，退出客户端还会回「没有进程属于已验证
+// 安装目录」。判据只用「安装根里有没有对方独占的启动桩」这一条确凿证据。
+function buildInstallLayout() {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'workdaddy-owner-'));
+  const cnRoot = path.join(tmp, 'WorkBuddy');
+  const aiRoot = path.join(tmp, 'WorkBuddyAI');
+  const versionDir = (root) => path.join(root, 'versions', '5.13.0');
+  for (const root of [cnRoot, aiRoot]) fs.mkdirSync(versionDir(root), { recursive: true });
+  // 官方安装版的启动桩只在安装根，实体进程在 versions/<版本>/ 下。
+  fs.writeFileSync(path.join(cnRoot, 'WorkBuddy.exe'), '');
+  fs.writeFileSync(path.join(aiRoot, 'WorkBuddyAI.exe'), '');
+  const cnApp = path.join(versionDir(cnRoot), 'WorkBuddy-app.exe');
+  const aiApp = path.join(versionDir(aiRoot), 'WorkBuddy-app.exe');
+  for (const file of [cnApp, aiApp]) fs.writeFileSync(file, '');
+  return {
+    tmp,
+    cnRoot,
+    aiRoot,
+    cnStub: path.join(cnRoot, 'WorkBuddy.exe'),
+    cnApp,
+    aiApp,
+    cleanup: () => fs.rmSync(tmp, { recursive: true, force: true }),
+  };
+}
+
+test('国际版目录里的同名实体进程按安装归属排除', () => {
+  const layout = buildInstallLayout();
+  try {
+    const owner = (profileId) => (binary) => boundary.isForeignProductInstall(binary, { profileId, profiles: PROFILES });
+    assert.equal(owner('workbuddy-cn')(layout.cnApp), false, '国内版自己的版本目录不能判成外来');
+    assert.equal(owner('workbuddy-cn')(layout.aiApp), true, '国际版安装根只有 WorkBuddyAI.exe，是国内版的外来安装');
+    assert.equal(owner('workbuddy-ai')(layout.aiApp), false, '国际版自己的版本目录不能判成外来');
+    assert.equal(owner('workbuddy-ai')(layout.cnApp), true, '国内版安装根只有 WorkBuddy.exe，是国际版的外来安装');
+    // 独占名必须由 profiles 推导：WorkBuddy-app.exe 两边都有，不能当判据。
+    assert.equal(boundary.profileExclusiveBinaryNames('workbuddy-cn', PROFILES).includes('WorkBuddy-app.exe'), false);
+    assert.deepEqual(boundary.profileExclusiveBinaryNames('workbuddy-cn', PROFILES), ['WorkBuddy.exe']);
+  } finally {
+    layout.cleanup();
+  }
+});
+
+test('便携布局没有启动桩时不能因缺少自身证据被误杀', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'workdaddy-portable-'));
+  try {
+    const portable = path.join(tmp, 'Portable', 'WorkBuddy-app.exe');
+    fs.mkdirSync(path.dirname(portable), { recursive: true });
+    fs.writeFileSync(portable, '');
+    assert.equal(boundary.isForeignProductInstall(portable, { profileId: 'workbuddy-cn', profiles: PROFILES }), false,
+      '没有对方启动桩就是没有证据，必须继续当成本产品的运行安装');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('两个产品同时在跑时只保留本产品的运行安装', () => {
+  const layout = buildInstallLayout();
+  try {
+    const names = new Set(['workbuddy.exe', 'workbuddy-app.exe']);
+    const processes = [
+      { ProcessId: 11, Name: 'WorkBuddy.exe', ExecutablePath: layout.cnStub },
+      { ProcessId: 12, Name: 'WorkBuddy-app.exe', ExecutablePath: layout.cnApp },
+      { ProcessId: 13, Name: 'WorkBuddy-app.exe', ExecutablePath: layout.aiApp },
+    ];
+    // 不过滤时国际版目录会被算成第二台安装，整条退出与切号链路失败关闭。
+    assert.throws(
+      () => boundary.selectRunningProfileBinary(names, processes, fs.realpathSync.native),
+      /多个安装目录/,
+      '同名进程不按归属区分就会把单产品运行误判成两台安装'
+    );
+    const running = boundary.selectRunningProfileBinary(names, processes, {
+      acceptBinary: (binary) => !boundary.isForeignProductInstall(binary, { profileId: 'workbuddy-cn', profiles: PROFILES }),
+    });
+    assert.equal(running, layout.cnStub, '排除外来进程后应选安装根的启动桩');
+  } finally {
+    layout.cleanup();
+  }
+});
+
+test('daemon 的进程枚举与路径记录都按安装归属收口', () => {
+  const read = (file) => fs.readFileSync(path.join(__dirname, '..', file), 'utf8')
+    .replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+  const daemon = read('daemon.js');
+  const start = daemon.indexOf('function enumerateWindowsWorkBuddyProcesses');
+  assert.ok(start > 0, '必须存在进程枚举函数');
+  assert.ok(daemon.slice(start, start + 2200).includes('isForeignProductInstall'),
+    '枚举源头必须过滤另一产品的同名进程，否则判活、退出、重启都会看错安装');
+  assert.ok(daemon.includes('filterProcessEnumeration(parsed'), '过滤后要保留枚举完整性元信息');
+  const resolveAt = daemon.indexOf('function resolveWorkBuddyBinary');
+  const resolveBody = daemon.slice(resolveAt, resolveAt + 6000);
+  assert.ok(resolveBody.includes('const recordIsForeign'), '被旧版本写坏的路径记录必须识别出来');
+  assert.ok(resolveBody.includes('healForeignRecord'), '选到本产品安装后要把记录改回本产品');
+  assert.ok(resolveBody.includes('configuredTarget.configured && !recordIsForeign'),
+    '外来记录不能进入自定义目标的选择分支');
+  assert.ok(resolveBody.includes('envCandidate && !foreignInstall(envCandidate)'),
+    '显式指定的二进制指向另一产品时必须失败关闭');
+  const launcher = read('win-launcher.js');
+  assert.ok(launcher.includes('acceptBinary: (binary) => !isForeignProductInstall'), '启动器的运行进程选择也要收口');
+  assert.ok(launcher.includes('envCandidate && !isForeignProductInstall'), '启动器的显式指定也要收口');
 });

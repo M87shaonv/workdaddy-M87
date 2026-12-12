@@ -106,12 +106,14 @@ const {
   detectNativeWindowsPrivilege,
   buildNativeProcessQuery,
   enumerationProcessList,
+  filterProcessEnumeration,
   filterVerifiedWindowsProcesses,
   filterVerifiedNodeProcesses,
   parseCimProcessResult,
   parseCimProcessResultDetailed,
   resolveWindowsExecutable,
   sameWindowsInstall,
+  isForeignProductInstall,
   officialInstallEntry,
   selectProfileBinary,
   selectRunningProfileBinary,
@@ -5637,6 +5639,10 @@ const PROFILE_BINARY_NAMES = new Set((
 ).map((name) => String(name).toLowerCase()));
 
 // 返回带完整性元信息的枚举结果；不可读的匹配行会标记 complete=false。
+// 四产品共用同一批进程名，国内版与国际版尤其共用 WorkBuddy-app.exe。按名字枚举出的
+// 结果必须再按安装归属过一遍，否则另一产品的实体进程会被当成本产品的运行证据：
+// 退出客户端时「存在当前 profile 进程，但没有进程属于已验证安装目录」、路径自愈把记录
+// 改写成另一产品目录、关掉本产品后 daemon 被另一产品进程吊住不退出，都是这一条来的。
 function enumerateWindowsWorkBuddyProcesses() {
   const names = [...PROFILE_BINARY_NAMES].map((name) => `\"${name}\"`).join(',');
   const helper = path.join(__dirname, 'windows-process-boundary.ps1');
@@ -5645,10 +5651,16 @@ function enumerateWindowsWorkBuddyProcesses() {
   const result = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command], {
     encoding: 'utf8', timeout: 10000, windowsHide: true,
   });
-  return parseCimProcessResultDetailed(result, {
+  const parsed = parseCimProcessResultDetailed(result, {
     requireCommandLine: true, requireCurrentOwner: true, requireNativeArguments: true,
     allowTransientNotFound: true,
   });
+  // 归属判定只做目录与启动桩检查，不需要 realpath：进程已消失时按「非外来」保留，
+  // 由后续验证层处理，避免因为瞬时消失改写枚举完整性结论。
+  return filterProcessEnumeration(parsed, (process) => !isForeignProductInstall(
+    String((process && process.ExecutablePath) || ''),
+    { profileId: PROFILE.id, profiles: PROFILES }
+  ));
 }
 
 function queryWindowsWorkBuddyProcesses() {
@@ -5708,11 +5720,23 @@ function resolveWorkBuddyBinary() {
   const processEnumeration = enumerateWindowsWorkBuddyProcesses();
   // 解析运行中的安装目录前必须确认枚举完整，部分结果不得用来选择或无进程结论。
   assertProcessEnumerationComplete(processEnumeration);
-  const runningBin = selectRunningProfileBinary(PROFILE_BINARY_NAMES, processEnumeration.processes);
+  // 国内版与国际版的进程名并不互斥：国际版预览包会复用 WorkBuddy-app.exe。只按名字
+  // 枚举会把国际版的实体进程认成本产品的运行安装，随后的路径自愈还会把本产品的
+  // workbuddy-target.json 改写成国际版目录。归属判定收敛在 windows-process-boundary.js。
+  const foreignInstall = (binary) => isForeignProductInstall(binary, { profileId: PROFILE.id, profiles: PROFILES });
+  const runningBin = selectRunningProfileBinary(PROFILE_BINARY_NAMES, processEnumeration.processes, {
+    acceptBinary: (binary) => !foreignInstall(binary),
+  });
   const configuredTarget = readWorkBuddyTarget({ dataDir: DATA_DIR, profileId: PROFILE.id });
-  const configuredBin = tryFile(configuredTarget.binary);
+  const recordedBin = tryFile(configuredTarget.binary);
+  // 旧版本可能已经把另一产品的安装写进记录。它不是本产品的客户端位置，不能用来
+  // 选择入口；按「记录缺失」继续解析，选中本产品安装后再把记录改回来。
+  const recordIsForeign = !!recordedBin && foreignInstall(recordedBin);
+  const configuredBin = recordIsForeign ? null : recordedBin;
+  if (recordIsForeign) log('[target] 记录的客户端路径属于另一产品的安装，已忽略: ' + recordedBin);
   // 1) 显式指定；若当前 profile 已运行，必须与运行路径完全一致。
-  const envBin = tryFile(process.env.WBSWITCH_WORKBUDDY_BIN);
+  const envCandidate = tryFile(process.env.WBSWITCH_WORKBUDDY_BIN);
+  const envBin = envCandidate && !foreignInstall(envCandidate) ? envCandidate : null;
   if (process.env.WBSWITCH_WORKBUDDY_BIN && !envBin) {
     throw new Error('WBSWITCH_WORKBUDDY_BIN 不是可验证的当前 profile 主程序；登录信息未修改');
   }
@@ -5724,7 +5748,17 @@ function resolveWorkBuddyBinary() {
     }
     return (wbBinaryCache = envBin);
   }
-  if (configuredTarget.configured) {
+  // 记录被旧版本写成了另一产品的目录时，选到本产品的安装后必须把记录改回去，
+  // 否则每次启动都要重新判定，面板上的客户端路径也一直是错的。
+  const healForeignRecord = (binary) => {
+    if (!recordIsForeign || !binary) return binary;
+    const entry = officialInstallEntry(binary, PROFILE.binaryNames) || binary;
+    log('[target] 记录的客户端路径属于另一产品安装，已改写为本产品安装: ' + entry);
+    healWorkBuddyTarget(entry, configuredTarget);
+    if (entry) PROFILE.appPath = entry;
+    return entry;
+  };
+  if (configuredTarget.configured && !recordIsForeign) {
     // 老版本写的 target 可能没有 clientType。只要它没有自己的数据根、登录文件、
     // 会话库与接口地址，它就只是「客户端装在哪里」的位置记录，不存在第二套登录数据，
     // 按官方安装包处理；带这些字段才是企业版/自定义目标，不能认错目录。
@@ -5750,10 +5784,14 @@ function resolveWorkBuddyBinary() {
     return (wbBinaryCache = selection.binary);
   }
   // 2) 运行中当前 profile 的主程序优先（便携安装）。
-  if (runningBin) return (wbBinaryCache = runningBin);
+  if (runningBin) return (wbBinaryCache = healForeignRecord(runningBin));
   const discovered = [];
   const addCandidate = (candidate) => {
     const hit = tryFile(candidate);
+    if (hit && foreignInstall(hit)) {
+      log('[target] 忽略另一产品安装目录下的同名程序: ' + hit);
+      return;
+    }
     if (hit) discovered.push(hit);
   };
   // 3) 收集磁盘和注册表候选；无运行进程时只能接受唯一真实路径。
@@ -5810,7 +5848,7 @@ function resolveWorkBuddyBinary() {
   if (discovered.length > 1) {
     log('检测到多个 dormant WorkBuddy 安装目录，按发现优先级选择: ' + selected);
   }
-  return selected ? (wbBinaryCache = selected) : null;
+  return selected ? (wbBinaryCache = healForeignRecord(selected)) : null;
 }
 
 function runCommand(command, args, options = {}) {

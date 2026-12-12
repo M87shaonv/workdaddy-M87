@@ -42,6 +42,7 @@ const {
   resolveWindowsExecutable,
   sameWindowsPath,
   sameWindowsInstall,
+  isForeignProductInstall,
   sameWindowsInstallPath,
   selectRunningProfileBinary,
   selectPreferredDiscoveredBinary,
@@ -769,9 +770,15 @@ function findWorkBuddy() {
   };
   const runningBin = selectRunningProfileBinary(
     [...PROFILE_BINARY_NAMES],
-    filterProcessList(getWorkBuddyProcesses(), (process) => !isPrewarmProcess(process))
+    filterProcessList(getWorkBuddyProcesses(), (process) => !isPrewarmProcess(process)),
+    // 国内版与国际版共用 WorkBuddy-app.exe 进程名：另一产品目录下的同名进程不能
+    // 被当成本产品的运行安装，否则启动器会用错目录去拉起或退出客户端。
+    { acceptBinary: (binary) => !isForeignProductInstall(binary, { profileId: PROFILE.id, profiles: PROFILES }) }
   );
-  const envBin = tryFile(process.env.WBSWITCH_WORKBUDDY_BIN);
+  const envCandidate = tryFile(process.env.WBSWITCH_WORKBUDDY_BIN);
+  // 显式指定也不能指向另一产品的安装：那样会拉起、退出错的客户端。
+  const envBin = envCandidate && !isForeignProductInstall(envCandidate, { profileId: PROFILE.id, profiles: PROFILES })
+    ? envCandidate : null;
   if (process.env.WBSWITCH_WORKBUDDY_BIN && !envBin) {
     throw new Error('WBSWITCH_WORKBUDDY_BIN 不是可验证的当前 profile 主程序');
   }
@@ -786,6 +793,11 @@ function findWorkBuddy() {
   const discovered = [];
   const addCandidate = (candidate) => {
     const hit = tryFile(candidate);
+    // 扫描根包含另一产品的安装目录，同名实体进程要按安装归属排除。
+    if (hit && isForeignProductInstall(hit, { profileId: PROFILE.id, profiles: PROFILES })) {
+      log('[target] 忽略另一产品安装目录下的同名程序: ' + hit);
+      return;
+    }
     if (hit) discovered.push(hit);
   };
   addCandidate(PROFILE.appPath);

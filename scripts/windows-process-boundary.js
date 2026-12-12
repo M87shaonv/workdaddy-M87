@@ -401,6 +401,18 @@ function selectProfileBinary(options = {}) {
   throw new Error('检测到当前 profile 正从另一安装目录运行，登录信息未修改');
 }
 
+// 官方安装版的目录布局：启动桩在安装根，实体进程在 <安装根>\versions\<版本>\ 下。
+// 入口解析与产品归属判定必须共用同一套根目录推导，避免两处对 versions 层级各认一遍。
+// 返回值按「安装根优先」排列：版本目录只在安装根里找不到启动桩时才有意义。
+function installRootsOf(binary) {
+  const target = String(binary || '').trim();
+  if (!target) return [];
+  const pathApi = path.win32;
+  const dir = pathApi.dirname(pathApi.normalize(target));
+  const parent = pathApi.dirname(dir);
+  return pathApi.basename(parent).toLowerCase() === 'versions' ? [pathApi.dirname(parent), dir] : [dir];
+}
+
 // 官方安装版把启动桩放在安装根、实体进程放在 <安装根>\versions\<版本>\ 下。
 // 重新拉起客户端必须用安装根的启动桩：它负责版本选择与后续更新，直接拿版本目录里的
 // 实体进程当入口会让更新链路失配。找不到启动桩时退回运行中的那一份。
@@ -408,9 +420,7 @@ function officialInstallEntry(binary, processNames = [], exists = fs.existsSync)
   const target = String(binary || '').trim();
   if (!target) return '';
   const pathApi = path.win32;
-  const dir = pathApi.dirname(pathApi.normalize(target));
-  const parent = pathApi.dirname(dir);
-  const roots = pathApi.basename(parent).toLowerCase() === 'versions' ? [pathApi.dirname(parent), dir] : [dir];
+  const roots = installRootsOf(target);
   const names = Array.from(new Set(Array.from(processNames instanceof Set ? processNames : (processNames || []))
     .map((name) => String(name || '').trim()).filter(Boolean)));
   for (const root of roots) {
@@ -422,6 +432,52 @@ function officialInstallEntry(binary, processNames = [], exists = fs.existsSync)
     }
   }
   return target;
+}
+
+// 四产品可能同时装在同一台机器上，进程名并不唯一：国际版预览包会复用国内版的
+// WorkBuddy-app.exe。只按名字枚举会把另一产品的实体进程认成本产品的运行安装，
+// 随后的路径自愈还会把本产品的 workbuddy-target.json 改写成另一产品的目录。
+// 归属判据只用「安装根里有没有对方独占的启动桩」这一条确凿证据：只在拿到对方
+// 证据、且没有本产品证据时才丢弃候选，缺少启动桩的便携布局不受影响。
+function profileExclusiveBinaryNames(profileId, profiles) {
+  const map = profiles && typeof profiles === 'object' ? profiles : {};
+  const own = map[profileId];
+  if (!own || !Array.isArray(own.binaryNames)) return [];
+  const others = new Set();
+  for (const [id, profile] of Object.entries(map)) {
+    if (id === profileId || !profile) continue;
+    for (const name of profile.binaryNames || []) others.add(String(name).toLowerCase());
+  }
+  const seen = new Set();
+  const result = [];
+  for (const name of own.binaryNames) {
+    const key = String(name || '').toLowerCase();
+    if (!key || others.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    result.push(String(name));
+  }
+  return result;
+}
+
+function isForeignProductInstall(binary, options = {}) {
+  const profileId = String(options.profileId || '');
+  const profiles = options.profiles || {};
+  if (!profileId) return false;
+  const roots = installRootsOf(binary);
+  if (!roots.length) return false;
+  const own = profileExclusiveBinaryNames(profileId, profiles);
+  const foreign = [];
+  for (const id of Object.keys(profiles)) {
+    if (id === profileId) continue;
+    foreign.push(...profileExclusiveBinaryNames(id, profiles));
+  }
+  if (!foreign.length) return false;
+  const exists = typeof options.exists === 'function' ? options.exists : fs.existsSync;
+  const root = roots[0];
+  const present = (names) => names.some((name) => {
+    try { return exists(path.win32.join(root, name)); } catch (_) { return false; }
+  });
+  return present(foreign) && !present(own);
 }
 
 function resolveWindowsCommandToken(value, realpath = fs.realpathSync.native) {
@@ -506,7 +562,13 @@ function selectVerifiedProcessPids(expectedBinary, processes, realpath = fs.real
     .map((process) => process.ProcessId);
 }
 
-function selectRunningProfileBinary(profileNames, processes, realpath = fs.realpathSync.native) {
+function selectRunningProfileBinary(profileNames, processes, realpath = fs.realpathSync.native, options = {}) {
+  // 第三个位置参数沿用解析器；需要传选项时可直接用对象代替它。
+  if (realpath && typeof realpath === 'object') {
+    options = realpath;
+    realpath = fs.realpathSync.native;
+  }
+  const acceptBinary = typeof options.acceptBinary === 'function' ? options.acceptBinary : null;
   const names = profileNames instanceof Set ? profileNames : new Set(profileNames || []);
   const binaries = new Map();
   for (const item of Array.isArray(processes) ? processes : []) {
@@ -521,6 +583,9 @@ function selectRunningProfileBinary(profileNames, processes, realpath = fs.realp
     if (path.win32.basename(executable).toLowerCase() !== name) {
       throw new Error(`Executable name does not match CIM Name for PID ${process.ProcessId}`);
     }
+    // 同名进程可能属于另一产品的安装，必须在进入「多个安装目录」判定之前排除，
+    // 否则单个产品的稳定运行也会被当成两台安装。
+    if (acceptBinary && !acceptBinary(executable)) continue;
     binaries.set(executable.toLowerCase(), executable);
   }
   if (binaries.size > 1) {
@@ -704,6 +769,9 @@ module.exports = {
   detectWindowsPrivilege,
   detectNativeWindowsPrivilege,
   nativeLauncherFileName,
+  installRootsOf,
+  isForeignProductInstall,
+  profileExclusiveBinaryNames,
   officialInstallEntry,
   resolveNativeLauncher,
   assertStandardWindowsPrivilege,
