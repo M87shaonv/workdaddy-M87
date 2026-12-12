@@ -574,12 +574,24 @@ test('工作流把 Gitee 同步接进发布链路并保持非强制推送', () =
   assert.match(workflow, /^ {6}gitee_backfill:$/m, 'gitee_backfill 输入必须位于 workflow_dispatch.inputs 下');
 
   const mirror = workflow.slice(workflow.indexOf('mirror-gitee-refs:'), workflow.indexOf('publish-gitee:'));
-  assert.match(mirror, /git -c http\.extraheader=/, '令牌不能写进 .git\/config');
+  // Gitee 的 Basic 认证用户名必须是令牌属主的登录名，写死 x-access-token
+  // 这类 GitHub 占位会被判成 The token username invalid，推送直接 403。
+  // 注释里会提到这个错误写法，所以只在非注释行里查。
+  const workflowCode = workflow.split('\n')
+    .filter((line) => !/^\s*#/.test(line))
+    .join('\n');
+  assert.doesNotMatch(workflowCode, /x-access-token/, '不能写死 GitHub 风格的令牌用户名');
+  assert.match(workflow, /api\/v5\/user\?access_token=/, 'gate 必须校验令牌并取属主');
+  assert.match(workflow, /echo "login=\$login" >> "\$GITHUB_OUTPUT"/, 'gate 必须输出令牌属主');
+  assert.match(workflow, /^ {6}login: \$\{\{ steps\.gate\.outputs\.login \}\}$/m, '属主必须作为 job 输出传递');
+  assert.match(mirror, /GITEE_USER: \$\{\{ needs\.gitee-gate\.outputs\.login \}\}/, '镜像作业必须取 gate 查到的属主');
+  assert.match(mirror, /printf '%s:%s' "\$GITEE_USER" "\$GITEE_TOKEN"/, 'Basic 认证用户名必须是令牌属主');
+  assert.match(mirror, /http\.extraheader=Authorization: Basic \$auth/, '令牌不能写进 .git/config');
   assert.match(mirror, /push "\$repo_url" "\$\{refspecs\[@\]\}"/);
   assert.doesNotMatch(mirror, /--force(?!-with-lease)/, '分叉时必须失败，不能强制覆盖');
   // Gitee 上的 tag 常常是轻量 tag，GitHub 上是附注 tag，同一个提交也会被
   // already exists 拒绝；必须先 ls-remote 比对解引用后的提交，相同就跳过。
-  assert.match(mirror, /git ls-remote --tags/, '必须先读远端 tag 再决定推不推');
+  assert.match(mirror, /git "\$\{git_auth\[@\]\}" ls-remote --tags/, '必须先读远端 tag 再决定推不推');
   assert.match(mirror, /rev-parse "\$tag\^\{\}"/, '必须按解引用后的提交比对');
   assert.match(mirror, /拒绝覆盖/, '不同提交必须直接失败');
 });

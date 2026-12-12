@@ -908,6 +908,7 @@ jobs:
     outputs:
       enabled: ${{ steps.gate.outputs.enabled }}
       repo: ${{ steps.gate.outputs.repo }}
+      login: ${{ steps.gate.outputs.login }}
 
     steps:
       - name: Check Gitee token
@@ -929,8 +930,33 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
+
+          # Gitee 的 HTTPS 推送用 Basic 认证，用户名必须是令牌属主的登录名。
+          # 写死 x-access-token 这类占位会被判成 The token username invalid，
+          # 所以这里向 Gitee 直接问属主，同时把令牌是否可用提前判定，
+          # 不把失败留到后面的写操作。
+          resp="$(curl -sS --max-time 20 -w '\n%{http_code}' \
+            "https://gitee.com/api/v5/user?access_token=${GITEE_TOKEN}" || true)"
+          code="$(printf '%s' "$resp" | tail -n 1)"
+          body="$(printf '%s' "$resp" | sed '$d')"
+          # jq 在 GitHub 托管 runner 上自带，缺了就退回正则，不能因为工具缺失
+          # 把有效令牌判成无效。
+          login="$(printf '%s' "$body" | jq -r '.login // empty' 2>/dev/null \
+            || printf '%s' "$body" | sed -n 's/.*"login"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+          if [ "$code" != "200" ] || [ -z "$login" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Gitee 同步失败"
+              echo ""
+              echo "Gitee 令牌校验未通过，HTTP $code，分支镜像与发行版上传已跳过。"
+              echo "去 Gitee 设置重新生成私人令牌并勾选 projects 权限，再更新 GitHub 仓库 Secrets 里的 GITEE_TOKEN。"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::GITEE_TOKEN 校验失败，Gitee API 返回 HTTP $code"
+            exit 1
+          fi
           echo "enabled=true" >> "$GITHUB_OUTPUT"
-          echo "Gitee 仓库 $repo，令牌已配置" >> "$GITHUB_STEP_SUMMARY"
+          echo "login=$login" >> "$GITHUB_OUTPUT"
+          echo "Gitee 仓库 $repo，令牌属主 $login" >> "$GITHUB_STEP_SUMMARY"
 
   mirror-gitee-refs:
     name: Mirror branches and tags to Gitee
@@ -949,16 +975,24 @@ jobs:
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
           GITEE_REPO: ${{ needs.gitee-gate.outputs.repo }}
+          GITEE_USER: ${{ needs.gitee-gate.outputs.login }}
+          GIT_TERMINAL_PROMPT: '0'
         run: |
           set -euo pipefail
           repo_url="https://gitee.com/$GITEE_REPO.git"
           # 令牌只进 http.extraheader，不写进 .git/config，也不拼进远端地址。
-          auth="$(printf 'x-access-token:%s' "$GITEE_TOKEN" | base64 -w0)"
+          # 用户名取自 gate 查到的令牌属主，不能写成固定占位。
+          if [ -z "${GITEE_USER:-}" ]; then
+            echo "::error::Gitee 令牌属主为空，前置校验未通过"
+            exit 1
+          fi
+          auth="$(printf '%s:%s' "$GITEE_USER" "$GITEE_TOKEN" | base64 -w0)"
+          git_auth=(-c "http.extraheader=Authorization: Basic $auth")
 
           # Gitee 上的 tag 可能是轻量 tag，GitHub 上是附注 tag：同一个提交也算
           # 不同对象，直接 push 会被 already exists 拒绝。先读远端，逐个比对
           # 解引用后的提交，相同就跳过，不同就失败，绝不覆盖别人的 tag。
-          remote_tags="$(git ls-remote --tags "$repo_url")"
+          remote_tags="$(git "${git_auth[@]}" ls-remote --tags "$repo_url")"
           declare -A remote_peel=()
           while read -r oid ref; do
             [ -n "$ref" ] || continue
@@ -992,7 +1026,7 @@ jobs:
           if [ "${#refspecs[@]}" -eq 0 ]; then
             echo '没有需要同步的引用'
           else
-            git -c http.extraheader="Authorization: Basic $auth" push "$repo_url" "${refspecs[@]}"
+            git "${git_auth[@]}" push "$repo_url" "${refspecs[@]}"
           fi
           echo "已同步 ${#refspecs[@]} 个引用到 $GITEE_REPO，跳过 $skipped_tags 个已存在的 tag" >> "$GITHUB_STEP_SUMMARY"
 

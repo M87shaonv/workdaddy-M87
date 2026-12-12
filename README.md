@@ -137,7 +137,7 @@ git config core.hooksPath .githooks
 
 配额决定范围：Gitee 社区版单仓库附件总量 1GB、单附件 100MB，而三平台 25 个资产一个版本就约 1.02GB（Windows 424MB、Linux 282MB、macOS 318MB）。因此镜像 Windows 的 12 个资产加 macOS 的 4 个 dmg，再加 `SHA256SUMS.txt`，合计约 741MB（最大单包 79.5MB）；Linux 的 8 个 deb 只在 GitHub 发布。按 `--keep 1` 先删掉旧版本的整条发行版再上传，站点上只保留最新一个版本。要再放开 Linux 前先确认配额，全量会被预算校验直接拦下。
 
-启用方式：在 GitHub 仓库 Settings 的 Secrets 里新建 `GITEE_TOKEN`，值为 Gitee 私人令牌并勾选 `projects`；可选仓库变量 `GITEE_REPO` 覆盖默认仓库 `M87monster/workdaddy-M87`。没配令牌时该链路跳过并在运行摘要里说明，不影响 GitHub 发布。已有版本要在 Gitee 补发，手动运行 Release 工作流并勾选 `gitee_backfill`。
+启用方式：在 GitHub 仓库 Settings 的 Secrets 里新建 `GITEE_TOKEN`，值为 Gitee 私人令牌并勾选 `projects`；可选仓库变量 `GITEE_REPO` 覆盖默认仓库 `M87monster/workdaddy-M87`。令牌必须属于对镜像仓库有写权限的 Gitee 账号，推送时的工作流用户名取自该令牌的属主登录名，不需要另外配置。没配令牌时该链路跳过并在运行摘要里说明，不影响 GitHub 发布；令牌配了但校验不过时 `gitee-gate` 直接失败并在摘要里写出 HTTP 码，不会把错误拖到推送阶段。已有版本要在 Gitee 补发，手动运行 Release 工作流并勾选 `gitee_backfill`。
 
 ## 许可
 
