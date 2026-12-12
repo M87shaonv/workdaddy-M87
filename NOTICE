@@ -72,6 +72,11 @@ Third-party code and inspiration:
   https://github.com/lucide-icons/lucide
   The bot, settings-2, pin, copy, check, x, grip-vertical, sparkles, plus,
   eye-off, and trash-2 SVG paths are reused in inject.js.
+- electron/rcedit, MIT License,
+  Copyright (c) 2013 GitHub Inc.
+  https://github.com/electron/rcedit
+  The unmodified rcedit-x64.exe binary ships in scripts/ and is used to rewrite
+  icon resources of Windows executables for the custom icon feature.
 
 Bundled third-party components (license texts ship inside every package):
 - Node.js 22.23.1, MIT License, Copyright Node.js contributors,

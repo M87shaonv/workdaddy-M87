@@ -1,6 +1,8 @@
 # 运行时与安装产物（可重新获取或构建）
 scripts/runtime/
 *.exe
+# 构建必需的第三方二进制，随源码携带（electron/rcedit，供自定义图标功能改写 exe 图标资源）
+!scripts/rcedit-x64.exe
 *.msi
 *.dmg
 *.zip

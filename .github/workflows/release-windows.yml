@@ -14,6 +14,11 @@ on:
         required: false
         type: boolean
         default: false
+      gitee_backfill:
+        description: '只补发 Gitee 发行版，复用已发布的 GitHub Release 资产'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -888,6 +893,200 @@ jobs:
             }
             $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           }
+
+  gitee-gate:
+    name: Gitee mirror gate
+    needs: verify
+    # 分支同步跟着每次推送走，发行版只在 master/tag 发布时更新。
+    # 令牌只能配在仓库 Secrets 里，没配时整条链路跳过并在总结里说明，
+    # 不能把 GitHub 发布判成失败。
+    if: |
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      enabled: ${{ steps.gate.outputs.enabled }}
+      repo: ${{ steps.gate.outputs.repo }}
+
+    steps:
+      - name: Check Gitee token
+        id: gate
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_REPO: ${{ vars.GITEE_REPO }}
+        run: |
+          set -euo pipefail
+          repo="${GITEE_REPO:-M87monster/workdaddy-M87}"
+          echo "repo=$repo" >> "$GITHUB_OUTPUT"
+          if [ -z "${GITEE_TOKEN:-}" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Gitee 同步已跳过"
+              echo ""
+              echo "仓库未配置 GITEE_TOKEN，Gitee 发行版保持原样。"
+              echo "去 GitHub 仓库 Settings - Secrets and variables - Actions 新建 GITEE_TOKEN，值为 Gitee 私人令牌并勾选 projects 权限。"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+          echo "Gitee 仓库 $repo，令牌已配置" >> "$GITHUB_STEP_SUMMARY"
+
+  mirror-gitee-refs:
+    name: Mirror branches and tags to Gitee
+    needs: [verify, gitee-gate]
+    if: needs.gitee-gate.outputs.enabled == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Push refs to Gitee
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_REPO: ${{ needs.gitee-gate.outputs.repo }}
+        run: |
+          set -euo pipefail
+          repo_url="https://gitee.com/$GITEE_REPO.git"
+          # 令牌只进 http.extraheader，不写进 .git/config，也不拼进远端地址。
+          auth="$(printf 'x-access-token:%s' "$GITEE_TOKEN" | base64 -w0)"
+
+          # Gitee 上的 tag 可能是轻量 tag，GitHub 上是附注 tag：同一个提交也算
+          # 不同对象，直接 push 会被 already exists 拒绝。先读远端，逐个比对
+          # 解引用后的提交，相同就跳过，不同就失败，绝不覆盖别人的 tag。
+          remote_tags="$(git ls-remote --tags "$repo_url")"
+          declare -A remote_peel=()
+          while read -r oid ref; do
+            [ -n "$ref" ] || continue
+            case "$ref" in
+              *'^{}') remote_peel["${ref%'^{}'}"]="$oid" ;;
+              *) [ -n "${remote_peel[$ref]:-}" ] || remote_peel["$ref"]="$oid" ;;
+            esac
+          done <<< "$remote_tags"
+
+          refspecs=()
+          while read -r ref; do
+            [ -n "$ref" ] || continue
+            refspecs+=("$ref:refs/heads/${ref#refs/remotes/origin/}")
+          done < <(git for-each-ref --format='%(refname)' refs/remotes/origin | grep -v '^refs/remotes/origin/HEAD$' || true)
+
+          skipped_tags=0
+          while read -r tag; do
+            [ -n "$tag" ] || continue
+            local_peel="$(git rev-parse "$tag^{}")"
+            if [ -z "${remote_peel[$tag]:-}" ]; then
+              refspecs+=("$tag:$tag")
+            elif [ "${remote_peel[$tag]}" = "$local_peel" ]; then
+              skipped_tags=$((skipped_tags + 1))
+              echo "tag $tag 已在 Gitee 且指向同一提交，跳过"
+            else
+              echo "tag $tag 在 Gitee 指向 ${remote_peel[$tag]}，本地是 $local_peel，拒绝覆盖" >&2
+              exit 1
+            fi
+          done < <(git for-each-ref --format='%(refname)' refs/tags || true)
+
+          if [ "${#refspecs[@]}" -eq 0 ]; then
+            echo '没有需要同步的引用'
+          else
+            git -c http.extraheader="Authorization: Basic $auth" push "$repo_url" "${refspecs[@]}"
+          fi
+          echo "已同步 ${#refspecs[@]} 个引用到 $GITEE_REPO，跳过 $skipped_tags 个已存在的 tag" >> "$GITHUB_STEP_SUMMARY"
+
+  publish-gitee:
+    name: Publish Gitee release
+    needs: [verify, plan, release, gitee-gate, mirror-gitee-refs]
+    # release 作业在「同版本已发布」时会整段跳过，补发场景必须能继续跑，
+    # 因此用 always() 显式放开跳过态，再用结果判断把关。
+    # 引用没同步成功就不发发行版：发行版指向不存在的提交比不发更难排查。
+    if: |
+      always() &&
+      needs.gitee-gate.outputs.enabled == 'true' &&
+      needs.verify.result == 'success' &&
+      needs.plan.result == 'success' &&
+      needs.mirror-gitee-refs.result == 'success' &&
+      ((needs.plan.outputs.release == 'true' && needs.release.result == 'success') ||
+       (inputs.gitee_backfill == true && (needs.release.result == 'success' || needs.release.result == 'skipped')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    concurrency:
+      group: gitee-release-publish
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Download Windows and macOS assets from GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p gitee-assets
+          # Windows 12 个（含 4 个旧名别名）加 macOS 4 个 dmg 合计约 741MB，
+          # 落在 Gitee 1GB 配额内；再加上 Linux 的 8 个 deb 就会越过 1GB，所以 Linux 只在 GitHub 发布。
+          gh release download "$TAG" --dir gitee-assets \
+            --pattern '*-Setup-*.exe' --pattern '*-Portable-*.zip' \
+            --pattern '*.dmg' \
+            --pattern 'SHA256SUMS.txt'
+          test -f gitee-assets/SHA256SUMS.txt
+          ls -l gitee-assets
+
+      - name: Sync Windows and macOS assets to Gitee
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          REPO: ${{ needs.gitee-gate.outputs.repo }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          TARGET: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          FORCE_RELEASE: ${{ inputs.force_release == true && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          # 说明沿用 GitHub Release 正文，两个站点看到同一份发布说明。
+          gh release view "$TAG" --json body -q .body > gitee-notes.md
+          # 同一版本重建（force_release）时 GitHub 上的包已经换了，Gitee 侧
+          # 同名附件必须删了重传，否则站点上留着旧包和旧 SHA256SUMS。
+          extra=()
+          if [ "$FORCE_RELEASE" = "true" ]; then
+            extra+=(--replace-existing)
+          fi
+          node scripts/gitee-release-sync.js \
+            --repo "$REPO" \
+            --tag "$TAG" \
+            --version "$VERSION" \
+            --asset-dir gitee-assets \
+            --platforms windows,macos \
+            --keep 1 \
+            --target "$TARGET" \
+            --notes-file gitee-notes.md "${extra[@]}" 2>&1 | tee gitee-sync.log
+
+      - name: Report Gitee sync result
+        if: always()
+        run: |
+          set -uo pipefail
+          {
+            echo "### Gitee 发行版同步"
+            echo ""
+            if [ -f gitee-sync.log ]; then
+              grep -E '^GITEE_SYNC=' gitee-sync.log || true
+              echo ""
+              echo '```'
+              grep -E '^\[gitee\]' gitee-sync.log | tail -n 30 || true
+              echo '```'
+            else
+              echo "未生成同步日志，检查上一步输出。"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
   smoke-portable:
     name: Portable package smoke test

@@ -293,7 +293,7 @@ function productFileBaseFor(profileId) {
 // macOS 壳只覆盖运行时文件；Windows 暂存复制同一 scripts 树。
 // 新增运行时模块必须进入此清单，避免某个平台继续携带旧壳代码。
 const BUILD_RUNTIME_FILES = [
-  'daemon.js', 'daemon-exit.js', 'api-host.js', 'auto-copy-audit.js',
+  'daemon.js', 'daemon-exit.js', 'api-host.js', 'auto-copy-audit.js', 'avatar-icon.js', 'rcedit-x64.exe',
   'shared-session-pool.js', 'shared-pool-journal.js', 'ownership-migration.js', 'search-request.js',
   'session-search.js', 'account-identity.js', 'session-copy-error.js',
   'persona.js', 'markdown-preview.js', 'renderer-api-bridge.js', 'account-bridge.js',

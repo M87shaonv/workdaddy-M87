@@ -3967,7 +3967,21 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '删除后会直接修改官方 models.json，已备份到备选模型的配置不会受影响。': 'Deleting directly modifies the official models.json; configs backed up under Backup models remain unaffected.',
     '当前模型已删除': 'Current model deleted', '删除模型备份？': 'Delete model backup?',
     '删除后无法恢复，但不会影响官方 models.json。': 'Cannot be restored after deletion, but the official models.json is unaffected.',
-    '删除模型备份失败：': 'Failed to delete model backup:', '头像预览': 'Avatar preview', '自定义头像': 'Custom avatar', '自定义': 'Custom', '无效的头像图片': 'Invalid avatar image', '添加头像': 'Add avatar', '删除头像': 'Delete avatar', '头像图片读取失败': 'Could not read avatar image', '头像保存失败，请清理存储空间后重试': 'Could not save avatar; free storage space and retry', '点击恢复官方头像': 'Click to restore the official avatar',
+    '删除模型备份失败：': 'Failed to delete model backup:', '图标预览': 'Icon preview', '自定义图标': 'Custom icon', '自定义': 'Custom', '无效的图标图片': 'Invalid icon image', '添加图标': 'Add icon', '删除图标': 'Delete icon', '图标图片读取失败': 'Could not read icon image', '图标保存失败，请清理存储空间后重试': 'Could not save icon; free storage space and retry', '点击恢复官方头像': 'Click to restore the official avatar',
+    '自定义 Daddy 图标': 'Custom Daddy icon', 'Daddy 色': 'Daddy color', 'Daddy 原色': 'Daddy default', '表情': 'Face', '天线球色': 'Antenna ball', '生成图标': 'Generate icon', '生成中': 'Generating',
+    '图标': 'Icon', '编辑图标': 'Edit icon', '删除自定义图标': 'Delete custom icon',
+    '删除后无法恢复。': 'This cannot be undone.',
+    '删除后无法恢复，程序图标会恢复默认，需要重启资源管理器才能刷新图标。': 'This cannot be undone. The program icon reverts to default and Explorer must restart for it to refresh.',
+    '图标已删除': 'Icon deleted', '图标已删除，程序图标已恢复默认': 'Icon deleted; the program icon is back to default', '图标已删除，程序图标恢复失败': 'Icon deleted; the program icon could not be restored',
+    '图标已更新 ✓': 'Icon updated ✓', '图标已保存，程序图标暂未写入。': 'Icon saved; the program icon was not written:', '图标已保存；': 'Icon saved; ',
+    '图标已生效，程序图标与任务栏图标已更新': 'Icon applied; the program icon and taskbar icon are updated', '图标已生效，但程序图标写入失败：': 'Icon applied, but writing the program icon failed:',
+    '图标已保存。程序图标需要管理员权限，以管理员身份启动后写入': 'Icon saved. The program icon needs administrator rights and is written on the next start as administrator',
+    '图标已生成，已设为当前图标': 'Icon generated and set as the current icon', '图标生成失败：': 'Icon generation failed:',
+    '需要重启资源管理器': 'Restart Explorer to apply', '今后不再提示': 'Do not show this again',
+    '应用后需要重建资源管理器才能刷新图标，请先关闭文件夹窗口，取消则不应用。': 'Explorer must be restarted to refresh the icon. Close open folder windows first; cancel keeps the current icon.',
+    '经典': 'Classic', '微笑': 'Smile', '开心': 'Happy', '眨眼': 'Wink', '酷': 'Cool', '爱心': 'Love', '困倦': 'Sleepy', '专注': 'Focus',
+    '暖白': 'Warm white', '冷白': 'Cool white', '米白': 'Cream white', '粉白': 'Pink white', '紫白': 'Lilac white', '银白': 'Silver white', '青白': 'Aqua white', '奶油': 'Butter', '薄荷白': 'Mint white', '天蓝白': 'Sky white', '柠檬白': 'Lemon white', '玫瑰白': 'Rose white',
+    '珊瑚红': 'Coral', '琥珀橙': 'Amber', '柠黄': 'Lemon yellow', '青柠': 'Lime', '薄荷绿': 'Mint green', '青绿': 'Teal', '天蓝': 'Sky blue', '紫': 'Violet',
     '未找到该账号已记录的登录文件名，拒绝猜测写入目标': 'No recorded login filename for this account; refusing to guess a write target',
 
     // —— 第七批：头像/主题/安装器/休眠等散落整句 ——
@@ -4637,7 +4651,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   }
 
   function createAvatarLibrary(storage) {
-    var key = 'wbsAvatarLibrary', state = { selected: 'workbuddy', items: [] };
+    var key = 'wbsAvatarLibrary', state = { selected: 'workdaddy', items: [] };
+    // 预设已收敛到机器人：老用户存过的 default / workbuddy 一律归一为 workdaddy，保证始终有可选中的项。
+    function normalizePreset(id) { return id === 'default' || id === 'workbuddy' ? 'workdaddy' : id; }
     function validImage(src) { return typeof src === 'string' && /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(src); }
     try {
       var saved = JSON.parse(storage.getItem(key) || 'null');
@@ -4646,15 +4662,28 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         state.items = saved.items.filter(function (item) {
           if (!item || typeof item.id !== 'string' || !/^custom-[a-z0-9-]+$/.test(item.id) || ids.has(item.id) || !validImage(item.src)) return false;
           ids.add(item.id); return true;
-        }).map(function (item) { return { id: item.id, src: item.src }; });
-        if (saved.selected === 'default' || saved.selected === 'workbuddy' || saved.selected === 'workdaddy' || ids.has(saved.selected)) state.selected = saved.selected;
+        }).map(function (item) {
+          // 生成器产出的头像要连同 SVG 参数一起保留，否则重启后切回它时无法重建程序图标
+          var m = item.meta && typeof item.meta === 'object' && typeof item.meta.svg === 'string' && item.meta.svg ? item.meta : null;
+          return {
+            id: item.id, src: item.src,
+            meta: m ? { svg: m.svg, expr: String(m.expr || ''), shell: String(m.shell || ''), ball: String(m.ball || '') } : null,
+          };
+        });
+        var savedSelected = normalizePreset(saved.selected);
+        if (savedSelected === 'workdaddy' || ids.has(savedSelected)) state.selected = savedSelected;
       } else {
         var legacy = storage.getItem('wbsAvatar');
         if (validImage(legacy)) { state.items = [{ id: 'custom-legacy', src: legacy }]; state.selected = 'custom-legacy'; }
-        else if (legacy === 'workdaddy') state.selected = 'workdaddy';
+        else if (normalizePreset(legacy) === 'workdaddy') state.selected = 'workdaddy';
       }
     } catch (_) {}
-    function snapshot() { return { selected: state.selected, items: state.items.map(function (item) { return { id: item.id, src: item.src }; }) }; }
+    function snapshot() {
+      return {
+        selected: state.selected,
+        items: state.items.map(function (item) { return { id: item.id, src: item.src, meta: item.meta || null }; }),
+      };
+    }
     function commit(next) {
       storage.setItem(key, JSON.stringify(next));
       state = next;
@@ -4663,29 +4692,34 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     return {
       snapshot: snapshot,
       select: function (id) {
-        if (id !== 'default' && id !== 'workbuddy' && id !== 'workdaddy' && !state.items.some(function (item) { return item.id === id; })) return;
-        var next = snapshot(); next.selected = id; commit(next);
+        var target = normalizePreset(id);
+        if (target !== 'workdaddy' && !state.items.some(function (item) { return item.id === target; })) return;
+        var next = snapshot(); next.selected = target; commit(next);
       },
-      add: function (src) {
-        if (!validImage(src)) throw new Error('无效的头像图片');
+      add: function (src, meta) {
+        if (!validImage(src)) throw new Error('无效的图标图片');
         var next = snapshot(), id;
         do { id = 'custom-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10); }
         while (next.items.some(function (item) { return item.id === id; }));
-        next.items.push({ id: id, src: src }); next.selected = id; commit(next); return id;
+        next.items.push({ id: id, src: src, meta: meta || null }); next.selected = id; commit(next); return id;
+      },
+      // 生成器产出的头像带着明白的 SVG 与配色，切回它时要能重新写程序图标
+      metaOf: function (id) {
+        var found = state.items.filter(function (item) { return item.id === id; })[0];
+        return found && found.meta ? found.meta : null;
+      },
+      srcOf: function (id) {
+        var found = state.items.filter(function (item) { return item.id === id; })[0];
+        return found ? found.src : '';
       },
       remove: function (id) {
         if (!state.items.some(function (item) { return item.id === id; })) return;
         var next = snapshot(); next.items = next.items.filter(function (item) { return item.id !== id; });
-        next.selected = 'workdaddy'; commit(next);
+        // 只有删掉的是当前选中项时才回落到机器人，删别的不能把用户当前头像换掉
+        if (next.selected === id) next.selected = 'workdaddy';
+        commit(next);
       },
     };
-  }
-
-  function resolveAvatarChoice(saved, official, brand, defaultAvatar) {
-    if (saved === 'default') return { preset: 'default', src: defaultAvatar };
-    if (saved === 'workdaddy') return { preset: 'workdaddy', src: brand };
-    if (typeof saved === 'string' && /^data:image\/(png|jpeg|webp);base64,/.test(saved)) return { preset: 'custom', src: saved };
-    return { preset: 'workbuddy', src: official };
   }
 
   function checkinHtml(a) {
@@ -21354,13 +21388,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       // 否则 CodeDaddy 会静默丢掉整块 UI（曾经把低负载模式吞掉过一次）。
       var avatarCard =
         (hasAvatarLibrary ? '<div class="wbs-pcard wbs-avatar-card">' +
-        '<div class="wbs-pcard-title">头像</div>' +
+        '<div class="wbs-pcard-title">图标</div>' +
         '<div class="wbs-avatar-row">' +
-        '<label class="wbs-avatar-option wbs-avatar-default-option" title="默认头像"><input type="radio" name="wbs-avatar-preset" value="default"><img class="wb-avatar__img" data-avatar-image="default" alt="默认头像"></label>' +
-        '<label class="wbs-avatar-option" title="WorkBuddy"><input type="radio" name="wbs-avatar-preset" value="workbuddy"><img class="wb-avatar__img" data-avatar-image="workbuddy" alt="WorkBuddy"></label>' +
-        '<label class="wbs-avatar-option" title="WorkDaddy"><input type="radio" name="wbs-avatar-preset" value="workdaddy"><img data-avatar-image="workdaddy" alt="WorkDaddy"></label>' +
+        '<label class="wbs-avatar-option" title="' + escAttr(CAPS.appName || 'WorkDaddy') + '"><input type="radio" name="wbs-avatar-preset" value="workdaddy"><img data-avatar-image="workdaddy" alt="' + escAttr(CAPS.appName || 'WorkDaddy') + '"></label>' +
         '<div class="wbs-avatar-custom-list" id="wbs-avatar-custom-list"></div>' +
-        '<button class="wbs-avatar-add" id="wbs-avatar-upload" type="button" title="添加头像" aria-label="添加头像"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>' +
+        '<button class="wbs-avatar-add" id="wbs-avatar-edit" type="button" title="编辑图标" aria-label="编辑图标"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4l10.5-10.5a2.5 2.5 0 0 0-3.5-3.5L4.5 16.5V20z"/><path d="M13.5 6.5l4 4"/></svg></button>' +
+        '<button class="wbs-avatar-add" id="wbs-avatar-upload" type="button" title="添加图标" aria-label="添加图标"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>' +
         '<input type="file" id="wbs-avatar-file" accept="image/png,image/jpeg,image/webp" style="display:none">' +
         '</div>' +
         '</div>' : '');
@@ -22734,12 +22767,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var removeAvatar = t.closest ? t.closest('[data-avatar-delete]') : null;
         if (removeAvatar) {
           e.preventDefault();
-          try { avatarLibrary.remove(removeAvatar.getAttribute('data-avatar-delete')); applyAvatar(); }
-          catch (_) { toast('头像保存失败，请清理存储空间后重试', true, root); }
+          // 删除不可撤销，先确认；确认后若删的是当前程序图标，再按恢复链路刷新图标
+          requestAvatarDelete(removeAvatar.getAttribute('data-avatar-delete'));
           return;
         }
         var av = t.closest ? t.closest('#wbs-avatar-upload') : null;
         if (av) { var af = themePane.querySelector('#wbs-avatar-file'); if (af) af.click(); return; }
+        var aedit = t.closest ? t.closest('#wbs-avatar-edit') : null;
+        if (aedit) { openAvatarEditor(); return; }
       });
       themePane.addEventListener('change', function (e) {
         var t = e.target;
@@ -22748,9 +22783,27 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           return;
         }
         if (t && t.name === 'wbs-avatar-preset') {
-          try { avatarLibrary.select(t.value); }
-          catch (_) { toast('头像保存失败，请清理存储空间后重试', true, root); }
+          var nextPick = t.value;
+          var prevPick = avatarLibrary.snapshot().selected;
+          if (nextPick === prevPick) return;
+          // 弹窗没关之前库里还是旧值，2 秒轮询会把选中环拨回去；先记下待切换项，让选中态停在刚点的那格
+          avatarPendingPick = nextPick;
           applyAvatar();
+          // 先提示再切换：取消就把选中项退回原样，不切过去
+          gateIconChange(function () {
+            avatarPendingPick = '';
+            try { avatarLibrary.select(nextPick); }
+            catch (_) { toast('图标保存失败，请清理存储空间后重试', true, root); }
+            applyAvatar();
+            if (nextPick === 'workdaddy') { restoreAvatarProgramIcon({ onSettled: function () { finishIconChange(); } }); return; }
+            applyAvatarIconFromMeta(avatarLibrary.metaOf(nextPick), nextPick, avatarLibrary.srcOf(nextPick));
+            finishIconChange();
+          }, function () {
+            avatarPendingPick = '';
+            var back = themePane.querySelector('input[name="wbs-avatar-preset"][value="' + prevPick + '"]');
+            if (back) back.checked = true;
+            applyAvatar();
+          });
           return;
         }
         if (t && t.id === 'wbs-theme-file') {
@@ -22782,15 +22835,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                 if (!alive) return;
                 avatarLibrary.add(dataUrl);
                 applyAvatar();
-                toast('头像已更新 ✓', false, root);
+                toast('图标已更新 ✓', false, root);
               } catch (e) {
-                toast('头像保存失败，请清理存储空间后重试', true, root);
+                toast('图标保存失败，请清理存储空间后重试', true, root);
               }
             };
-            imgEl.onerror = function () { if (alive) toast('头像图片读取失败', true, root); };
+            imgEl.onerror = function () { if (alive) toast('图标图片读取失败', true, root); };
             imgEl.src = reader2.result;
           };
-          reader2.onerror = function () { if (alive) toast('头像图片读取失败', true, root); };
+          reader2.onerror = function () { if (alive) toast('图标图片读取失败', true, root); };
           reader2.readAsDataURL(f2);
           t.value = '';
         }
@@ -24114,50 +24167,29 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       });
     }
 
-    // ===== 头像（官方 footer-brand-logo SVG / 自定义上传，localStorage 持久化，定时保持）=====
+    // ===== 图标库（出厂图标 + 自定义上传，localStorage 持久化；只驱动程序与任务栏图标）=====
     var avatarLibrary = createAvatarLibrary({
       getItem: function (key) { return localStorage.getItem(key); },
       setItem: function (key, value) { localStorage.setItem(key, value); },
       removeItem: function (key) { localStorage.removeItem(key); },
     });
-    // WorkBuddy 官方品牌 logo（footer-brand-logo），作为 WorkBuddy 预设头像
-    var OFFICIAL_LOGO_SVG =
-      '<svg xmlns="http://www.w3.org/2000/svg" width="161" height="161" viewBox="0 0 161 161" fill="none">' +
-      '<g clip-path="url(#c0)">' +
-      '<path d="M123.136 12.5936C124.714 11.1778 124.809 11.1233 125.967 11.0538C127.842 10.9168 129.56 11.8165 132.484 14.4786C139.316 20.6865 148.829 33.4498 154.743 44.349L157.028 48.5792L160.255 50.1832C163.371 51.7577 168.483 54.986 170.618 56.7173C171.583 57.5155 171.718 57.5323 172.722 57.1418C177.253 55.3774 183.742 57.716 189.466 63.2075C194.619 68.1461 199.554 76.584 201.445 83.6267C201.721 84.7601 202.087 87.1965 202.22 89.0111C202.652 95.383 200.608 100.473 196.673 102.776C195.869 103.24 195.815 103.366 195.838 105.371C196.019 114.913 193.447 124.438 188.28 133.727C182.447 144.157 172.061 154.947 158.004 165.112C150.456 170.605 132.596 181.01 124.521 184.663C105.178 193.371 89.6718 196.712 76.2024 195.062C68.1682 194.089 59.074 190.952 53.6933 187.312C52.2768 186.332 52.0529 186.272 50.9706 186.582C45.2104 188.237 37.6668 184.836 31.258 177.722C28.7019 174.878 24.5759 167.896 23.2384 164.16C20.1449 155.416 20.7603 147.526 24.8811 142.814C25.9459 141.6 25.9789 141.549 25.7463 139.507C25.3622 136.166 25.1878 131.223 25.3633 128.032L25.5029 125.051L21.0275 117.135C14.0977 104.805 9.69618 94.4507 7.99809 86.5401C7.10166 82.2025 7.1576 80.2787 8.2587 78.8548C8.92882 77.995 11.1261 77.105 13.7757 76.6156C20.4456 75.4446 34.9927 76.5037 51.1768 79.361L52.8581 79.6521L56.552 76.384C62.6848 70.9515 66.7595 67.9056 74.2707 63.2222C82.0993 58.3241 90.9344 54.2952 100.884 51.1047L104.076 50.0813L105.83 45.474C112.113 28.8884 118.548 16.6611 123.136 12.5936ZM70.508 97.5819C63.407 101.682 59.8561 103.732 57.2472 106.03C46.6828 115.333 42.7347 130.067 47.2323 143.406C48.343 146.7 50.3925 150.251 54.4921 157.351C58.5918 164.452 60.6425 168.003 62.9398 170.612C72.2427 181.176 86.9773 185.125 100.316 180.627C103.61 179.516 107.161 177.466 114.262 173.367L155.11 149.783C162.211 145.684 165.762 143.633 168.371 141.336C178.935 132.033 182.883 117.298 178.386 103.959C177.275 100.665 175.225 97.1139 171.126 90.013C167.026 82.9123 164.976 79.3619 162.678 76.753C153.375 66.1886 138.641 62.2405 125.302 66.7381C122.008 67.8488 118.457 69.8987 111.356 73.9984L70.508 97.5819Z" fill="#4C4F6B" fill-opacity="0.3"></path>' +
-      '<rect x="74.4458" y="126.121" width="16.1364" height="33.514" rx="8.06819" transform="rotate(-30 74.4458 126.121)" fill="#4C4F6B" fill-opacity="0.3"></rect>' +
-      '<rect x="117.981" y="100.984" width="16.1364" height="33.514" rx="8.06819" transform="rotate(-30 117.981 100.984)" fill="#4C4F6B" fill-opacity="0.3"></rect>' +
-      '</g><defs><clipPath id="c0"><rect width="161" height="161" rx="34.7421" fill="white"></rect></clipPath></defs></svg>';
-    // 第一个内置头像：用户指定的默认 PNG；第二个头像由官方 SVG 转 PNG。
-    var OFFICIAL_AVATAR = 'data:image/png;base64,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'; // 官方头像 PNG dataURL
-    var DEFAULT_AVATAR = OFFICIAL_AVATAR;
-    OFFICIAL_AVATAR = null;
-    var avatarWrapperStates = [], avatarImageStates = [];
-    function rememberAvatarWrapper(wrap) {
-      for (var i = 0; i < avatarWrapperStates.length; i++) {
-        if (avatarWrapperStates[i].node === wrap) return;
-      }
-      avatarWrapperStates.push({ node: wrap, backgroundImage: wrap.style.backgroundImage });
-    }
-    function rememberAvatarImage(img) {
-      for (var i = 0; i < avatarImageStates.length; i++) {
-        if (avatarImageStates[i].node === img) return;
-      }
-      avatarImageStates.push({ node: img, visibility: img.style.visibility, display: img.style.display });
-    }
+    // 旧版本把选中的图标写到过左下角用户头像：这里移除该节点，并把被隐藏、被清掉背景的官方头像还原
+    var restoredOldAvatarDom = false;
     function restoreAvatarDom() {
       var applied = document.querySelectorAll('[data-wbs-avatar-app]');
-      for (var i = 0; i < applied.length; i++) applied[i].remove();
-      for (var j = 0; j < avatarWrapperStates.length; j++) {
-        avatarWrapperStates[j].node.style.backgroundImage = avatarWrapperStates[j].backgroundImage;
+      for (var i = 0; i < applied.length; i++) {
+        var wrap = applied[i].parentNode;
+        applied[i].remove();
+        if (!wrap) continue;
+        wrap.style.backgroundImage = '';
+        var imgs = wrap.querySelectorAll('img');
+        for (var j = 0; j < imgs.length; j++) {
+          imgs[j].style.visibility = '';
+          imgs[j].style.display = '';
+        }
       }
-      for (var k = 0; k < avatarImageStates.length; k++) {
-        avatarImageStates[k].node.style.visibility = avatarImageStates[k].visibility;
-        avatarImageStates[k].node.style.display = avatarImageStates[k].display;
-      }
-      avatarWrapperStates = [];
-      avatarImageStates = [];
     }
+
     // SVG → PNG dataURL
     function svgToPng(svgStr, size) {
       return new Promise(function (resolve) {
@@ -24174,79 +24206,656 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svgStr);
       });
     }
-    // 将 WorkBuddy 官方品牌 SVG 转为第二个内置头像。
-    svgToPng(OFFICIAL_LOGO_SVG, 96).then(function (dataUrl) {
-      if (!alive) return;
-      OFFICIAL_AVATAR = dataUrl;
+    // ===== 机器人图标生成器 =====
+    // 逻辑与配色逐项复刻 design/avatar-system/gen_avatars.py（品牌原色为基座，其余 12 色继承品牌明暗节奏换相）。
+    var AVATAR_BRAND_BG = ['#34363d', '#17181d', '#050506'];
+    var AVATAR_BRAND_SIDE = ['#e3e6da', '#b5bdae', '#8b9785'];
+    var AVATAR_BRAND_RADIAL = ['#fffef7', '#eeeee9', '#dce0d4', '#b7c0ac'];
+    var AVATAR_BRAND_ANTENNA = ['#fffef7', '#eeeee9', '#bac3b0'];
+    var AVATAR_BRAND_EYE = ['#465443', '#687267'];
+    var AVATAR_APP_MASK = 'M360 0H664C790 0 853 0 901 24C944 46 978 80 1000 123C1024 171 1024 234 1024 360' +
+      'V664C1024 790 1024 853 1000 901C978 944 944 978 901 1000C853 1024 790 1024 664 1024' +
+      'H360C234 1024 171 1024 123 1000C80 978 46 944 24 901C0 853 0 790 0 664V360' +
+      'C0 234 0 171 24 123C46 80 80 46 123 24C171 0 234 0 360 0Z';
+    var AVATAR_EYE = '#465443', AVATAR_BLUSH = '#ff9eb0', AVATAR_DECO = '#a8b0c0';
+    // 12 色系：[key, 名称, 色相, 饱和增强倍数]
+    var AVATAR_FAMILIES = [
+      ['warm', '暖白', 40, 1.2], ['cool', '冷白', 214, 1.3], ['cream', '米白', 45, 1.8],
+      ['pink', '粉白', 8, 1.9], ['lilac', '紫白', 268, 1.9], ['silver', '银白', 220, 0.8],
+      ['aqua', '青白', 178, 1.4], ['butter', '奶油', 36, 2.6], ['mint', '薄荷白', 145, 1.8],
+      ['sky', '天蓝白', 205, 2.2], ['lemon', '柠檬白', 52, 2.4], ['rose', '玫瑰白', 340, 1.9],
+    ];
+    // 天线球色 9 色：[key, 名称, 色相, 饱和增强倍数]
+    // 只保留肉眼可分辨的色相，去掉近重复色（玫瑰红/桃粉≈珊瑚红、金≈柠黄）
+    var AVATAR_BALLS = [
+      ['coral', '珊瑚红', 348, 4.5], ['amber', '琥珀橙', 32, 4.8], ['lemonj', '柠黄', 48, 4.8],
+      ['lime', '青柠', 85, 4.2], ['mintj', '薄荷绿', 158, 3.4], ['teal', '青绿', 175, 3.8],
+      ['skyj', '天蓝', 200, 4.8], ['indigo', '靛蓝', 240, 4.0], ['violet', '紫', 262, 4.0],
+    ];
+    // 9 款表情：[key, 名称]
+    var AVATAR_EXPRS = [
+      ['classic', '经典'], ['smile', '微笑'], ['happy', '开心'], ['wink', '眨眼'], ['cool', '酷'],
+      ['think', '思考'], ['love', '爱心'], ['sleepy', '困倦'], ['focus', '专注'],
+    ];
+    function avatarRgb(hexStr) {
+      return [parseInt(hexStr.slice(1, 3), 16) / 255, parseInt(hexStr.slice(3, 5), 16) / 255, parseInt(hexStr.slice(5, 7), 16) / 255];
+    }
+    function avatarHex2(r, g, b) {
+      return '#' + [r, g, b].map(function (v) {
+        // 与 Python round() 一致：四舍六入、正好 .5 取偶数，保证取色与 gen_avatars.py 完全相同
+        var x = Math.max(0, Math.min(1, v)) * 255, f = Math.floor(x), diff = x - f, n;
+        if (diff > 0.5) n = f + 1;
+        else if (diff < 0.5) n = f;
+        else n = f % 2 === 0 ? f : f + 1;
+        return (n < 16 ? '0' : '') + n.toString(16);
+      }).join('');
+    }
+    // colorsys.hls_to_rgb 的单通道取值
+    function avatarHueChannel(m1, m2, hue) {
+      var h = hue % 1;
+      if (h < 0) h += 1;
+      if (h < 1 / 6) return m1 + (m2 - m1) * h * 6;
+      if (h < 0.5) return m2;
+      if (h < 2 / 3) return m1 + (m2 - m1) * (2 / 3 - h) * 6;
+      return m1;
+    }
+    function avatarHlsHex(hue, l, s) {
+      var h = hue % 1;
+      if (h < 0) h += 1;
+      if (!s) return avatarHex2(l, l, l);
+      var m2 = l <= 0.5 ? l * (1 + s) : l + s - l * s;
+      var m1 = 2 * l - m2;
+      return avatarHex2(avatarHueChannel(m1, m2, h + 1 / 3), avatarHueChannel(m1, m2, h), avatarHueChannel(m1, m2, h - 1 / 3));
+    }
+    // 继承品牌该档的明度与染色强度，只换色相（k 为饱和增强，targetL 为强制明度）
+    function avatarRecolor(hexStr, hue, k, targetL) {
+      var rgb = avatarRgb(hexStr);
+      var maxc = Math.max(rgb[0], rgb[1], rgb[2]), minc = Math.min(rgb[0], rgb[1], rgb[2]);
+      // 与 colorsys.rgb_to_hls 同一运算顺序（sumc 先加再除），否则个别色会差 1/255
+      var sumc = maxc + minc, rangec = maxc - minc;
+      var l = sumc / 2, s = 0;
+      if (maxc !== minc) s = l <= 0.5 ? rangec / sumc : rangec / (2 - sumc);
+      s = Math.min(1, s * (typeof k === 'number' ? k : 1));
+      if (typeof targetL === 'number') l = targetL;
+      var hue360 = ((hue % 360) + 360) % 360;
+      return avatarHlsHex(hue360 / 360, l, s);
+    }
+    function avatarTone(list, key) {
+      for (var i = 0; i < list.length; i++) if (list[i][0] === key) return list[i];
+      return null;
+    }
+    function avatarShellColors(key) {
+      if (key === 'brand') return { radial: AVATAR_BRAND_RADIAL.slice(), side: AVATAR_BRAND_SIDE.slice() };
+      var tone = avatarTone(AVATAR_FAMILIES, key);
+      if (!tone) tone = AVATAR_FAMILIES[0];
+      var h = tone[2], k = tone[3];
+      return {
+        radial: AVATAR_BRAND_RADIAL.map(function (c) { return avatarRecolor(c, h, k); }),
+        side: AVATAR_BRAND_SIDE.map(function (c) { return avatarRecolor(c, h, k); }),
+      };
+    }
+    function avatarBallColors(key) {
+      if (key === 'brand') return AVATAR_BRAND_ANTENNA.slice();
+      var ball = avatarTone(AVATAR_BALLS, key);
+      if (!ball) return AVATAR_BRAND_ANTENNA.slice();
+      // 球与外壳同一套三段材质，整体压暗提饱和，成为视觉焦点
+      var targets = [0.80, 0.66, 0.50];
+      return AVATAR_BRAND_ANTENNA.map(function (c, i) { return avatarRecolor(c, ball[2], ball[3], targets[i]); });
+    }
+    function avRect(x, y, w, h, rx, fill, opacity) {
+      return '<rect x="' + x + '" y="' + y + '" width="' + w + '" height="' + h + '" rx="' + rx + '" fill="' + fill + '"' +
+        (opacity === undefined ? '' : ' fill-opacity="' + opacity + '"') + '/>';
+    }
+    function avCircle(cx, cy, r, fill, opacity) {
+      return '<circle cx="' + cx + '" cy="' + cy + '" r="' + r + '" fill="' + fill + '"' +
+        (opacity === undefined ? '' : ' fill-opacity="' + opacity + '"') + '/>';
+    }
+    function avEllipse(cx, cy, rx, ry, fill, opacity) {
+      return '<ellipse cx="' + cx + '" cy="' + cy + '" rx="' + rx + '" ry="' + ry + '" fill="' + fill + '"' +
+        (opacity === undefined ? '' : ' fill-opacity="' + opacity + '"') + '/>';
+    }
+    function avPath(d, stroke, width, linejoin) {
+      return '<path d="' + d + '" stroke="' + stroke + '" stroke-width="' + width + '" fill="none" stroke-linecap="round"' +
+        (linejoin ? ' stroke-linejoin="round"' : '') + '/>';
+    }
+    // 眼睛高光（左右各一，需与眼球交替叠放）
+    function avEyeGlowL() { return avRect(259, 430, 99, 158, 49.5, '#fff', 0.6); }
+    function avEyeGlowR() { return avRect(469, 430, 108, 162, 54, '#fff', 0.6); }
+    function avClassicEyes() {
+      return avEyeGlowL() + avRect(259, 425, 99, 158, 49.5, AVATAR_EYE) + avEyeGlowR() + avRect(469, 425, 108, 162, 54, AVATAR_EYE);
+    }
+    // 返回 [眼睛, 嘴]，与 gen_avatars.py 的 EXPR 定义一致
+    function avatarExprParts(expr) {
+      var eye = AVATAR_EYE;
+      if (expr === 'smile') return [avClassicEyes(), avPath('M340 626 Q415 684 490 626', eye, 22)];
+      if (expr === 'happy') {
+        return [
+          avCircle(308, 504, 54, eye) + avCircle(523, 506, 58, eye) + avCircle(286, 482, 14, '#fff', 0.85) + avCircle(501, 484, 14, '#fff', 0.85),
+          avPath('M352 628 Q383 672 415 638 Q447 672 478 628', eye, 22, true),
+        ];
+      }
+      if (expr === 'wink') {
+        return [
+          avEyeGlowL() + avRect(259, 425, 99, 158, 49.5, eye) + avPath('M470 500 Q523 458 576 500', eye, 22),
+          avPath('M372 640 Q415 664 462 622', eye, 20),
+        ];
+      }
+      if (expr === 'cool') {
+        return [
+          avRect(248, 452, 104, 74, 22, '#1f2430') + avRect(468, 452, 104, 74, 22, '#1f2430') +
+            avRect(352, 480, 116, 14, 7, '#1f2430') + avRect(258, 462, 26, 10, 5, '#5b6472', 0.7) + avRect(478, 462, 26, 10, 5, '#5b6472', 0.7),
+          avPath('M352 646 Q425 664 492 618', eye, 20),
+        ];
+      }
+      if (expr === 'think') {
+        return [
+          avEyeGlowL() + avRect(259, 430, 90, 150, 45, eye) + avEllipse(523, 500, 48, 34, eye) + avCircle(512, 492, 9, '#fff', 0.8),
+          avPath('M376 650 Q415 630 456 648', eye, 20),
+        ];
+      }
+      if (expr === 'love') {
+        var blush = avEllipse(236, 598, 36, 21, AVATAR_BLUSH, 0.8) + avEllipse(594, 598, 36, 21, AVATAR_BLUSH, 0.8);
+        return [
+          '<path d="M308 468 C278 432 250 452 256 492 L308 544 L360 492 C366 452 338 432 308 468 Z" fill="#E94560"/>' +
+            '<path d="M523 470 C493 434 465 454 471 494 L523 546 L575 494 C581 454 553 434 523 470 Z" fill="#E94560"/>',
+          blush + avPath('M394 634 Q415 660 436 634', eye, 18),
+        ];
+      }
+      if (expr === 'sleepy') {
+        return [avPath('M252 514 Q308 478 364 514', eye, 24) + avPath('M466 516 Q523 480 580 516', eye, 24), avEllipse(415, 646, 14, 9, eye)];
+      }
+      if (expr === 'focus') {
+        return [
+          avPath('M250 466 L366 490', eye, 18) + avPath('M576 466 L460 490', eye, 18) + avRect(252, 500, 112, 26, 13, eye) + avRect(470, 500, 112, 26, 13, eye),
+          avRect(372, 636, 86, 16, 8, eye),
+        ];
+      }
+      return [avClassicEyes(), ''];
+    }
+    // 表情装饰（困倦的 zzz + 气泡、思考的问号）
+    function avatarExprDeco(expr) {
+      if (expr === 'sleepy') {
+        return '<text x="548" y="446" font-family="Arial" font-size="48" font-weight="bold" fill="' + AVATAR_DECO + '" opacity="0.9">z</text>' +
+          '<text x="586" y="412" font-family="Arial" font-size="36" font-weight="bold" fill="' + AVATAR_DECO + '" opacity="0.8">z</text>' +
+          '<text x="616" y="386" font-family="Arial" font-size="26" font-weight="bold" fill="' + AVATAR_DECO + '" opacity="0.7">z</text>' +
+          '<circle cx="474" cy="630" r="28" fill="#dbeafe" fill-opacity="0.72" stroke="#93c5fd" stroke-width="4"/>' +
+          '<circle cx="463" cy="619" r="8" fill="#fff" fill-opacity="0.85"/>';
+      }
+      if (expr === 'think') return '<text x="596" y="452" font-family="Arial" font-size="92" font-weight="bold" fill="' + AVATAR_DECO + '" opacity="0.9">?</text>';
+      return '';
+    }
+    // 生成完整图标 SVG（1024 画布 + rotate(8 512 540) + 品牌渐变背景 + app-mask 圆角）
+    function buildAvatarSvg(expr, shell, ball) {
+      var parts = avatarExprParts(expr);
+      var eyes = parts[0], mouth = parts[1];
+      var sh = avatarShellColors(shell);
+      var s1 = sh.side[0], s2 = sh.side[1], ss = sh.side[2];
+      var r1 = sh.radial[0], r2 = sh.radial[1], r3 = sh.radial[2], r4 = sh.radial[3];
+      var bc = avatarBallColors(ball), b1 = bc[0], b2 = bc[1], b3 = bc[2];
+      var poleDefs, ballFill;
+      if (ball === 'brand') {
+        // 品牌球时杆与球同材质，保持一体
+        poleDefs = '<linearGradient id="antenna" x1="461" y1="157" x2="506" y2="312" gradientUnits="userSpaceOnUse">' +
+          '<stop stop-color="' + b1 + '"/><stop offset="0.6" stop-color="' + b2 + '"/><stop offset="1" stop-color="' + b3 + '"/></linearGradient>';
+        ballFill = 'url(#antenna)';
+      } else {
+        // 彩色球时杆回到外壳色
+        poleDefs = '<linearGradient id="pole" x1="461" y1="157" x2="506" y2="312" gradientUnits="userSpaceOnUse">' +
+          '<stop stop-color="' + r1 + '"/><stop offset="0.6" stop-color="' + r2 + '"/><stop offset="1" stop-color="' + r4 + '"/></linearGradient>' +
+          '<linearGradient id="ball" x1="447" y1="154" x2="500" y2="310" gradientUnits="userSpaceOnUse">' +
+          '<stop stop-color="' + b1 + '"/><stop offset="0.55" stop-color="' + b2 + '"/><stop offset="1" stop-color="' + b3 + '"/></linearGradient>';
+        ballFill = 'url(#ball)';
+      }
+      var eyeDefs = '';
+      if (shell === 'brand' && expr === 'classic') {
+        eyes = eyes.split('fill="' + AVATAR_EYE + '"').join('fill="url(#eyes)"');
+        eyeDefs = '<linearGradient id="eyes" x1="280" y1="420" x2="558" y2="610" gradientUnits="userSpaceOnUse">' +
+          '<stop stop-color="' + AVATAR_BRAND_EYE[0] + '"/><stop offset="1" stop-color="' + AVATAR_BRAND_EYE[1] + '"/></linearGradient>';
+      }
+      return '<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">' +
+        '<defs>' +
+        '<linearGradient id="bgGrad" x1="160" y1="0" x2="890" y2="1100" gradientUnits="userSpaceOnUse">' +
+        '<stop stop-color="' + AVATAR_BRAND_BG[0] + '"/><stop offset="0.5" stop-color="' + AVATAR_BRAND_BG[1] + '"/><stop offset="1" stop-color="' + AVATAR_BRAND_BG[2] + '"/></linearGradient>' +
+        '<linearGradient id="shellSide" x1="490" y1="315" x2="885" y2="910" gradientUnits="userSpaceOnUse">' +
+        '<stop stop-color="' + s1 + '"/><stop offset="0.48" stop-color="' + s2 + '"/><stop offset="1" stop-color="' + ss + '"/></linearGradient>' +
+        '<radialGradient id="shell" cx="0" cy="0" r="1" gradientTransform="translate(301 391) rotate(48) scale(762 909)" gradientUnits="userSpaceOnUse">' +
+        '<stop stop-color="' + r1 + '"/><stop offset="0.48" stop-color="' + r2 + '"/><stop offset="0.83" stop-color="' + r3 + '"/><stop offset="1" stop-color="' + r4 + '"/></radialGradient>' +
+        poleDefs + eyeDefs +
+        '<linearGradient id="rim" x1="311" y1="295" x2="796" y2="878" gradientUnits="userSpaceOnUse">' +
+        '<stop stop-color="#fff" stop-opacity="0.85"/><stop offset="1" stop-color="#fff" stop-opacity="0.04"/></linearGradient>' +
+        '<filter id="robot-shadow" x="-30%" y="-30%" width="170%" height="180%">' +
+        '<feDropShadow dx="8" dy="27" stdDeviation="22" flood-color="#24331f" flood-opacity="0.25"/></filter>' +
+        '<clipPath id="app-mask"><path d="' + AVATAR_APP_MASK + '"/></clipPath>' +
+        '</defs>' +
+        '<g clip-path="url(#app-mask)">' +
+        '<rect width="1024" height="1024" fill="url(#bgGrad)"/>' +
+        '<g transform="rotate(8 512 540)" filter="url(#robot-shadow)">' +
+        '<rect x="448" y="201" width="47" height="124" rx="23.5" fill="' + (ball === 'brand' ? 'url(#antenna)' : 'url(#pole)') + '"/>' +
+        '<circle cx="471.5" cy="188" r="42" fill="' + ballFill + '"/>' +
+        '<rect x="155" y="314" width="725" height="604" rx="155" fill="url(#shellSide)"/>' +
+        '<rect x="116" y="292" width="720" height="604" rx="154" fill="url(#shell)"/>' +
+        '<rect x="120" y="296" width="712" height="596" rx="150" stroke="url(#rim)" stroke-width="8"/>' +
+        eyes + mouth +
+        '</g></g>' + avatarExprDeco(expr) + '</svg>';
+    }
+    function avatarDataUri(svgText) { return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svgText); }
+    // 图标编辑器文案走与面板同一套词典，国际版不残留中文
+    function avatarTr(value) { return wbsTranslateString(value, WBS_LANGUAGE); }
+
+    // ===== 图标编辑弹窗（自定义 Daddy 图标：表情 / Daddy 色 / 天线球色）=====
+    var avatarEditorState = null;
+    function avatarEditorGroup(title, inner) {
+      return '<div class="wbs-avatar-editor-group"><div class="wbs-avatar-editor-label">' + title + '</div>' + inner + '</div>';
+    }
+    function avatarShellSwatchesHtml() {
+      var list = [['brand', 'Daddy 原色']].concat(AVATAR_FAMILIES.map(function (f) { return [f[0], f[1]]; }));
+      return list.map(function (item) {
+        var colors = avatarShellColors(item[0]);
+        var name = avatarTr(item[1]);
+        return '<button class="wbs-avatar-editor-swatch" type="button" data-avatar-shell="' + item[0] + '" title="' + name + '" aria-label="' + name + '" aria-pressed="false"' +
+          ' style="background:linear-gradient(135deg,' + colors.radial.join(',') + ')"></button>';
+      }).join('');
+    }
+    function avatarBallSwatchesHtml() {
+      var list = [['brand', 'Daddy 原色']].concat(AVATAR_BALLS.map(function (f) { return [f[0], f[1]]; }));
+      return list.map(function (item) {
+        var colors = avatarBallColors(item[0]);
+        var name = avatarTr(item[1]);
+        return '<button class="wbs-avatar-editor-swatch" type="button" data-avatar-ball="' + item[0] + '" title="' + name + '" aria-label="' + name + '" aria-pressed="false"' +
+          ' style="background:linear-gradient(160deg,' + colors.join(',') + ')"></button>';
+      }).join('');
+    }
+    // 生成结果缩放到 96（与上传流程同一套压缩）
+    function avatarShrinkImage(dataUrl, size) {
+      return new Promise(function (resolve) {
+        var img = new Image();
+        img.onload = function () {
+          try {
+            var c = document.createElement('canvas');
+            c.width = size; c.height = size;
+            c.getContext('2d').drawImage(img, 0, 0, size, size);
+            resolve(c.toDataURL('image/webp', 0.85));
+          } catch (e) { resolve(null); }
+        };
+        img.onerror = function () { resolve(null); };
+        img.src = dataUrl;
+      });
+    }
+    // 程序图标走后端写入，失败不影响图标生效
+    // 图标需要覆盖的位图尺寸（ICO 16~256，ICNS 128~512）
+    var AVATAR_ICON_SIZES = [16, 32, 48, 64, 128, 256, 512];
+    var lastAvatarIconId = ''; // 避免连点不同图标时重复写图标
+    var avatarPendingPick = ''; // 图标切换弹窗打开期间的待生效项，避免 2 秒轮询把选中态拨回旧值
+    // 早期库条目丢了 SVG 参数：退回用保存的位图重绘各尺寸，保证切回旧图标也能刷新图标
+    function avatarPngsFromImage(src, sizes) {
+      return new Promise(function (resolve) {
+        var img = new Image();
+        img.onload = function () {
+          var map = {};
+          try {
+            sizes.forEach(function (s) {
+              var c = document.createElement('canvas');
+              c.width = s; c.height = s;
+              var ctx = c.getContext('2d');
+              ctx.imageSmoothingEnabled = true;
+              if ('imageSmoothingQuality' in ctx) ctx.imageSmoothingQuality = 'high';
+              ctx.drawImage(img, 0, 0, s, s);
+              map[s] = c.toDataURL('image/png');
+            });
+          } catch (e) { return resolve({}); }
+          resolve(map);
+        };
+        img.onerror = function () { resolve({}); };
+        img.src = src;
+      });
+    }
+    // 用已保存的图标参数重新写程序图标：用户切回某张自定义图标时也能正常替换
+    function applyAvatarIconFromMeta(meta, avatarId, src) {
+      if (avatarId && avatarId === lastAvatarIconId) return;
+      lastAvatarIconId = avatarId || '';
+      var sizes = AVATAR_ICON_SIZES;
+      if (!meta || !meta.svg) {
+        if (!src) return;
+        avatarPngsFromImage(src, sizes).then(function (map) {
+          if (!map[256]) { if (avatarId) lastAvatarIconId = ''; return; }
+          pushAvatarIcon({ avatarId: avatarId, pngs: map });
+        }).catch(function () { if (avatarId) lastAvatarIconId = ''; });
+        return;
+      }
+      Promise.all(sizes.map(function (s) { return svgToPng(meta.svg, s); })).then(function (list) {
+        var map = {};
+        sizes.forEach(function (s, i) { if (list[i]) map[s] = list[i]; });
+        pushAvatarIcon({ svg: meta.svg, expr: meta.expr, shell: meta.shell, ball: meta.ball, avatarId: avatarId, pngs: map });
+      }).catch(function () {});
+    }
+    // 选回出厂图标时，程序图标也跟着回出厂样式
+    // options.silent 跳过成功提示，options.onSettled(ok) 在请求结束后回调，供调用方决定何时重启资源管理器
+    function restoreAvatarProgramIcon(options) {
+      options = options || {};
+      lastAvatarIconId = '';
+      return api('/api/avatar-icon/reset', { method: 'POST' })
+        .then(function () {
+          if (alive && !options.silent) toast('程序图标已恢复默认', false, root);
+          if (options.onSettled) options.onSettled(true);
+          return true;
+        })
+        .catch(function () {
+          if (options.onSettled) options.onSettled(false);
+          return false;
+        });
+    }
+    // 删除自定义图标：先确认，删掉的若是当前程序图标就一并恢复出厂图标并刷新缓存
+    function requestAvatarDelete(avatarId) {
+      if (!avatarId) return;
+      var wasSelected = avatarLibrary.snapshot().selected === avatarId;
+      confirmAvatarDelete(wasSelected, function () { deleteAvatarIcon(avatarId, wasSelected); });
+    }
+    // 面板内确认弹窗：蒙版只盖住面板，颜色沿用 .wbs-modal-* 体系
+    function confirmAvatarDelete(isProgramIcon, onOk) {
+      if (!root || !root.isConnected) { onOk(); return; }
+      if (root.querySelector('#wbs-avatar-delete-mask')) return;
+      var mask = el('div', 'wbs-modal-mask wbs-modal-mask-panel');
+      mask.id = 'wbs-avatar-delete-mask';
+      mask.style.display = 'flex';
+      var body = isProgramIcon ? '删除后无法恢复，程序图标会恢复默认，需要重启资源管理器才能刷新图标。' : '删除后无法恢复。';
+      mask.innerHTML = '<div class="wbs-modal" role="dialog" aria-modal="true" aria-label="' + avatarTr('删除自定义图标') + '">' +
+        '<div class="wbs-modal-title">' + avatarTr('删除自定义图标') + '</div>' +
+        '<div class="wbs-modal-body">' + avatarTr(body) + '</div>' +
+        '<div class="wbs-modal-actions">' +
+        '<button class="wbs-modal-btn" type="button" data-avatar-delete-act="cancel">' + avatarTr('取消') + '</button>' +
+        '<button class="wbs-modal-btn wbs-modal-danger" type="button" data-avatar-delete-act="ok">' + avatarTr('删除') + '</button>' +
+        '</div></div>';
+      function close() {
+        document.removeEventListener('keydown', onKey, true);
+        if (mask.parentNode) mask.parentNode.removeChild(mask);
+      }
+      function onKey(e) {
+        if (e.key !== 'Escape') return;
+        e.stopPropagation();
+        close();
+      }
+      mask.addEventListener('click', function (e) {
+        if (e.target === mask) { close(); return; }
+        var act = e.target.getAttribute && e.target.getAttribute('data-avatar-delete-act');
+        if (act === 'cancel') { close(); return; }
+        if (act === 'ok') { close(); onOk(); }
+      });
+      document.addEventListener('keydown', onKey, true);
+      var panel = root.querySelector('.wbs-panel');
+      (panel || root).appendChild(mask);
+      var okBtn = mask.querySelector('[data-avatar-delete-act="ok"]');
+      if (okBtn && okBtn.focus) okBtn.focus();
+    }
+    function deleteAvatarIcon(avatarId, wasSelected) {
+      try { avatarLibrary.remove(avatarId); }
+      catch (_) { toast('图标保存失败，请清理存储空间后重试', true, root); return; }
+      avatarPendingPick = '';
+      lastAvatarIconId = '';
       applyAvatar();
-    });
+      api('/api/avatar-icon')
+        .then(function (st) { return st; }, function () { return null; })
+        .then(function (st) {
+          // 取不到后端状态时按选中关系兜底：宁可多恢复一次出厂图标，也不留下指向已删条目的图标
+          var config = st && st.config;
+          var active = st === null ? wasSelected : !!(config && (config.avatarId ? config.avatarId === avatarId : wasSelected));
+          if (!active) { if (alive) toast('图标已删除', false, root); return; }
+          if (WBS_PLATFORM === 'win32') restartPending = true;
+          restoreAvatarProgramIcon({ silent: true }).then(function (ok) {
+            if (alive) toast(ok ? '图标已删除，程序图标已恢复默认' : '图标已删除，程序图标恢复失败', !ok, root);
+            finishIconChange();
+          });
+        });
+    }
+    var ICON_HINT_KEY = 'wbsIconRestartHint';
+    var restartPending = false;
+    function fireExplorerRestart() {
+      api('/api/avatar-icon/restart-explorer', { method: 'POST' })
+        .then(function () { if (alive) toast('正在重启资源管理器，图标随后刷新', false, root); })
+        .catch(function () {});
+    }
+    // 动作完成后才真正重启，避免图标还没写完就把资源管理器关掉
+    function finishIconChange() {
+      if (!restartPending) return;
+      restartPending = false;
+      // 等图标真正写完再重启，否则会读到旧 exe
+      setTimeout(fireExplorerRestart, 1200);
+    }
+    // Windows 的 exe 图标缓存只能靠重建资源管理器清掉；mac/linux 没有这个问题
+    // 先提示再执行：取消就什么都不做（不生成、不切换）
+    function gateIconChange(onOk, onCancel) {
+      if (WBS_PLATFORM !== 'win32') { onOk(); return; }
+      if (localStorage.getItem(ICON_HINT_KEY) === 'off') { restartPending = true; onOk(); return; }
+      if (!root || !root.isConnected) { onOk(); return; }
+      // 提示已经开着就不叠第二层，把这次点击按取消处理，选中态立刻退回原值
+      if (root.querySelector('#wbs-icon-gate-mask')) { if (onCancel) onCancel(); return; }
+      var mask = el('div', 'wbs-modal-mask');
+      mask.id = 'wbs-icon-gate-mask';
+      // 挂在面板根节点内并给到最高层级：面板/悬浮机器人/小窗都在这一层，晚挂载的遮罩才能盖住它们
+      mask.style.zIndex = '2147483647';
+      mask.innerHTML = '<div class="wbs-modal" role="dialog" aria-modal="true" aria-label="' + avatarTr('需要重启资源管理器') + '">' +
+        '<div class="wbs-modal-title">' + avatarTr('需要重启资源管理器') + '</div>' +
+        '<div class="wbs-modal-body">' + avatarTr('应用后需要重建资源管理器才能刷新图标，请先关闭文件夹窗口，取消则不应用。') + '</div>' +
+        '<label class="wbs-icon-gate-hint"><input type="checkbox" data-hint><span>' + avatarTr('今后不再提示') + '</span></label>' +
+        '<div class="wbs-modal-actions">' +
+        '<button class="wbs-modal-btn" type="button" data-act="cancel">' + avatarTr('取消') + '</button>' +
+        '<button class="wbs-modal-btn wbs-modal-ok" type="button" data-act="ok">' + avatarTr('确定') + '</button>' +
+        '</div></div>';
+      function close() { if (mask.parentNode) mask.parentNode.removeChild(mask); }
+      mask.addEventListener('click', function (ev) {
+        if (ev.target === mask) { close(); return; }
+        var act = ev.target && ev.target.getAttribute('data-act');
+        if (!act) return;
+        if (act === 'ok') {
+          if (mask.querySelector('[data-hint]').checked) localStorage.setItem(ICON_HINT_KEY, 'off');
+          restartPending = true;
+          close();
+          onOk();
+          return;
+        }
+        close();
+        if (onCancel) onCancel();
+      });
+      root.appendChild(mask);
+      var okBtn = mask.querySelector('[data-act="ok"]');
+      if (okBtn && okBtn.focus) okBtn.focus();
+    }
+    function pushAvatarIcon(payload) {
+      api('/api/avatar-icon', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) })
+        .then(function (resp) {
+          // 光栅化不可用时后端会返回 png:false，此时图标并未写入，不能提示"下次启动生效"
+          if (resp && resp.png === false) {
+            toast('图标已保存，程序图标暂未写入。' + ((resp.note) || '客户端未以调试端口运行'), true, root);
+            return;
+          }
+          // 后端会回报每个平台的执行细节（例如任务栏窗口没匹配到），有就照实显示
+          if (resp && resp.note) {
+            var failed = resp.applied && resp.applied.windows === false;
+            toast('图标已保存；' + resp.note, !!failed, root);
+            return;
+          }
+          // 需要管理员权限时程序图标还没写进去，单独成句，不能混在已更新的那句里
+          if (resp && resp.needsAdmin) {
+            toast('图标已保存。程序图标需要管理员权限，以管理员身份启动后写入', true, root);
+            return;
+          }
+          toast('图标已生效，程序图标与任务栏图标已更新；其余窗口下次启动后生效', false, root);
+        })
+        .catch(function (err) { toast('图标已生效，但程序图标写入失败：' + ((err && err.message) || err), true, root); });
+    }
+    function openAvatarEditor() {
+      if (root.querySelector('#wbs-avatar-editor-mask')) return;
+      avatarEditorState = { expr: 'classic', shell: 'brand', ball: 'brand' };
+      var mask = el('div', 'wbs-modal-mask');
+      mask.id = 'wbs-avatar-editor-mask';
+      // 与面板根节点同级并压到最高层级，避免被面板、悬浮机器人或小窗遮挡
+      mask.style.zIndex = '2147483647';
+      mask.innerHTML = '<div class="wbs-modal wbs-avatar-editor" role="dialog" aria-modal="true" aria-label="' + avatarTr('自定义 Daddy 图标') + '">' +
+        '<div class="wbs-modal-title">' + avatarTr('自定义 Daddy 图标') + '</div>' +
+        '<div class="wbs-avatar-editor-body">' +
+        '<div class="wbs-avatar-editor-preview"><img data-avatar-editor-preview alt="' + avatarTr('图标预览') + '"></div>' +
+        avatarEditorGroup(avatarTr('表情'), '<div class="wbs-avatar-editor-grid" data-avatar-editor-faces></div>') +
+        avatarEditorGroup(avatarTr('Daddy 色'), '<div class="wbs-avatar-editor-grid is-swatches">' + avatarShellSwatchesHtml() + '</div>') +
+        avatarEditorGroup(avatarTr('天线球色'), '<div class="wbs-avatar-editor-grid is-swatches">' + avatarBallSwatchesHtml() + '</div>') +
+        '</div>' +
+        '<div class="wbs-modal-actions">' +
+        '<button class="wbs-modal-btn" type="button" data-avatar-editor-cancel>' + avatarTr('取消') + '</button>' +
+        '<button class="wbs-modal-btn" type="button" data-avatar-editor-reset>' + avatarTr('重置') + '</button>' +
+        '<button class="wbs-modal-btn wbs-modal-ok" type="button" data-avatar-editor-create>' + avatarTr('生成图标') + '</button>' +
+        '</div></div>';
+      root.appendChild(mask);
+      var preview = mask.querySelector('[data-avatar-editor-preview]');
+      var faces = mask.querySelector('[data-avatar-editor-faces]');
+      var createBtn = mask.querySelector('[data-avatar-editor-create]');
+      function currentSvg() { return buildAvatarSvg(avatarEditorState.expr, avatarEditorState.shell, avatarEditorState.ball); }
+      function renderFaces() {
+        // 首次构建整排；之后换配色只更新缩略图 src，不重建 DOM，避免图片重新解码造成闪烁
+        if (!faces.dataset.built) {
+          faces.innerHTML = AVATAR_EXPRS.map(function (item) {
+            var name = avatarTr(item[1]);
+            return '<button class="wbs-avatar-editor-face' + (item[0] === avatarEditorState.expr ? ' is-active' : '') + '" type="button" data-avatar-expr="' + item[0] + '"' +
+              ' title="' + name + '" aria-label="' + name + '" aria-pressed="' + (item[0] === avatarEditorState.expr ? 'true' : 'false') + '">' +
+              '<img src="' + avatarDataUri(buildAvatarSvg(item[0], avatarEditorState.shell, avatarEditorState.ball)) + '" alt="' + name + '"><span>' + name + '</span></button>';
+          }).join('');
+          faces.dataset.built = '1';
+          return;
+        }
+        faces.querySelectorAll('[data-avatar-expr]').forEach(function (b) {
+          var img = b.querySelector('img');
+          if (img) img.src = avatarDataUri(buildAvatarSvg(b.getAttribute('data-avatar-expr'), avatarEditorState.shell, avatarEditorState.ball));
+        });
+      }
+      function syncPreview() {
+        preview.src = avatarDataUri(currentSvg());
+        // 预览外圈跟着外壳色走，换色时整块预览一起变，不只是一张图在闪
+        try {
+          var tint = avatarShellColors(avatarEditorState.shell).side[0];
+          preview.style.background = 'radial-gradient(120% 100% at 50% 0%,' + tint + '2e,rgba(23,24,29,0) 70%),#17181d';
+        } catch (_) {}
+        if (preview.animate) {
+          try {
+            var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+            if (!reduced) {
+              preview.animate([{ opacity: .4, transform: 'scale(.97)' }, { opacity: 1, transform: 'scale(1)' }],
+                { duration: 200, easing: 'cubic-bezier(.2,.8,.3,1)' });
+            }
+          } catch (_) {}
+        }
+      }
+      function syncActive() {
+        mask.querySelectorAll('[data-avatar-expr]').forEach(function (b) { var on = b.getAttribute('data-avatar-expr') === avatarEditorState.expr; b.classList.toggle('is-active', on); b.setAttribute('aria-pressed', on ? 'true' : 'false'); });
+        mask.querySelectorAll('[data-avatar-shell]').forEach(function (b) { var on = b.getAttribute('data-avatar-shell') === avatarEditorState.shell; b.classList.toggle('is-active', on); b.setAttribute('aria-pressed', on ? 'true' : 'false'); });
+        mask.querySelectorAll('[data-avatar-ball]').forEach(function (b) { var on = b.getAttribute('data-avatar-ball') === avatarEditorState.ball; b.classList.toggle('is-active', on); b.setAttribute('aria-pressed', on ? 'true' : 'false'); });
+      }
+      function onKey(e) { if (e.key === 'Escape') { e.stopPropagation(); closeEditor(); } }
+      function closeEditor() {
+        document.removeEventListener('keydown', onKey, true);
+        if (mask.parentNode) mask.parentNode.removeChild(mask);
+        avatarEditorState = null;
+      }
+      function createAvatar() {
+        var svgText = currentSvg();
+        var payload = { svg: svgText, expr: avatarEditorState.expr, shell: avatarEditorState.shell, ball: avatarEditorState.ball };
+        // 先提示再生成：取消就完全不产出
+        gateIconChange(function () { doCreateAvatar(payload); });
+      }
+      function doCreateAvatar(payload) {
+        var svgText = payload.svg;
+        createBtn.disabled = true;
+        createBtn.setAttribute('aria-busy', 'true');
+        createBtn.textContent = avatarTr('生成中');
+        // 面板自己就能把 SVG 画成位图，这里一次性把各尺寸 PNG 画好随请求带上；
+        // 后端不必再依赖调试端口光栅化，图标写入在非调试启动下也能成功。
+        Promise.all(AVATAR_ICON_SIZES.map(function (s) { return svgToPng(svgText, s); })).then(function (list) {
+          var map = {};
+          AVATAR_ICON_SIZES.forEach(function (s, i) { if (list[i]) map[s] = list[i]; });
+          payload.pngs = map;
+          return list[AVATAR_ICON_SIZES.indexOf(256)];
+        }).then(function (png) {
+          if (!png) throw new Error('生成失败');
+          return avatarShrinkImage(png, 96);
+        }).then(function (thumb) {
+          if (!alive) return;
+          // 图标库只收 png/jpeg/webp，这里落 96 的 webp 并自动选中
+          if (!thumb) throw new Error('生成失败');
+          payload.avatarId = avatarLibrary.add(thumb, { svg: svgText, expr: payload.expr, shell: payload.shell, ball: payload.ball });
+          lastAvatarIconId = payload.avatarId;
+          applyAvatar();
+          toast('图标已生成，已设为当前图标', false, root);
+          closeEditor();
+          pushAvatarIcon(payload);
+          finishIconChange(); // 生成完成后才重启资源管理器
+        }).catch(function (e2) {
+          if (!alive) return;
+          toast('图标生成失败：' + ((e2 && e2.message) || e2), true, root);
+          createBtn.disabled = false;
+          createBtn.removeAttribute('aria-busy');
+          createBtn.textContent = avatarTr('生成图标');
+        });
+      }
+      mask.addEventListener('click', function (e) {
+        var t = e.target;
+        var exprBtn = t.closest ? t.closest('[data-avatar-expr]') : null;
+        if (exprBtn) {
+          avatarEditorState.expr = exprBtn.getAttribute('data-avatar-expr');
+          syncActive(); syncPreview(); return;
+        }
+        var shellBtn = t.closest ? t.closest('[data-avatar-shell]') : null;
+        if (shellBtn) {
+          avatarEditorState.shell = shellBtn.getAttribute('data-avatar-shell');
+          renderFaces(); syncActive(); syncPreview(); return;
+        }
+        var ballBtn = t.closest ? t.closest('[data-avatar-ball]') : null;
+        if (ballBtn) {
+          avatarEditorState.ball = ballBtn.getAttribute('data-avatar-ball');
+          renderFaces(); syncActive(); syncPreview(); return;
+        }
+        if (t.closest && t.closest('[data-avatar-editor-cancel]')) { closeEditor(); return; }
+        if (t.closest && t.closest('[data-avatar-editor-reset]')) {
+          // 重置只回弹窗状态，不发请求
+          avatarEditorState = { expr: 'classic', shell: 'brand', ball: 'brand' };
+          renderFaces(); syncActive(); syncPreview(); return;
+        }
+        if (t.closest && t.closest('[data-avatar-editor-create]')) { createAvatar(); return; }
+        if (t === mask) closeEditor();
+      });
+      document.addEventListener('keydown', onKey, true);
+      renderFaces();
+      syncActive();
+      syncPreview();
+    }
+
+    // 图标卡只负责程序与任务栏图标：用户头像属于宿主账号，这里一律不碰
     function applyAvatar() {
       if (CAPS.nativeComposer || !avatarLibrary) return;
+      // 旧版本把选中的图标写到过左下角头像，热更新后要把那些节点与内联样式还原；只在首次进来时扫一遍，不跟着轮询跑
+      if (!restoredOldAvatarDom) {
+        restoredOldAvatarDom = true;
+        restoreAvatarDom();
+      }
       var saved = avatarLibrary.snapshot();
       var customList = root.querySelector('#wbs-avatar-custom-list');
       if (customList) {
         var signature = saved.items.map(function (item) { return item.id; }).join(',');
         if (customList.getAttribute('data-items') !== signature) {
           customList.innerHTML = saved.items.map(function (item) {
-            return '<div class="wbs-avatar-custom"><label class="wbs-avatar-option" title="自定义头像"><input type="radio" name="wbs-avatar-preset" value="' + escAttr(item.id) + '"><img data-avatar-image="' + escAttr(item.id) + '" src="' + escAttr(item.src) + '" alt="自定义头像"><span>自定义</span></label>' +
-              '<button class="wbs-avatar-delete" type="button" data-avatar-delete="' + escAttr(item.id) + '" title="删除头像" aria-label="删除头像"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7"/></svg></button></div>';
+            return '<div class="wbs-avatar-custom"><label class="wbs-avatar-option" title="自定义图标"><input type="radio" name="wbs-avatar-preset" value="' + escAttr(item.id) + '"><img data-avatar-image="' + escAttr(item.id) + '" src="' + escAttr(item.src) + '" alt="自定义图标"><span>自定义</span></label>' +
+              '<button class="wbs-avatar-delete" type="button" data-avatar-delete="' + escAttr(item.id) + '" title="删除图标" aria-label="删除图标"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7"/></svg></button></div>';
           }).join('');
           customList.setAttribute('data-items', signature);
         }
       }
-      var selected = saved.items.find(function (item) { return item.id === saved.selected; });
-      var choice = resolveAvatarChoice(selected ? selected.src : saved.selected, OFFICIAL_AVATAR, WBS_AVATAR_LOGO, DEFAULT_AVATAR);
-      var target = choice.src;
-      var wrap = document.querySelector('.user-menu-trigger-avatar');
+      // 列表重建或宿主重渲染后，选中环与出厂缩略图都要重新贴合当前选择
       root.querySelectorAll('input[name="wbs-avatar-preset"]').forEach(function (input) {
-        input.checked = input.value === saved.selected;
+        // 弹窗还没关时库里是旧值，选中态先跟着待切换项走，用户点哪格就停在哪格
+        input.checked = input.value === (avatarPendingPick || saved.selected);
         var image = input.parentNode.querySelector('img');
-        var src = input.value === 'default' ? DEFAULT_AVATAR : input.value === 'workbuddy' ? OFFICIAL_AVATAR : input.value === 'workdaddy' ? WBS_AVATAR_LOGO : null;
+        var src = input.value === 'workdaddy' ? WBS_AVATAR_LOGO : null;
         if (src && image && image.getAttribute('src') !== src) image.src = src;
       });
-      if (!target) {
-        restoreAvatarDom();
-        return;
-      }
-      if (wrap && target) {
-        rememberAvatarWrapper(wrap);
-        // 官方默认头像图片改用 visibility:hidden（保留占位与布局，仅不可见）：
-        // 不能 display:none——头像容器尺寸由这张 img 撑开，display:none 会让容器塌陷成 0×0，
-        // 导致昵称等相邻元素位置错乱（盖到头像上）。
-        try {
-          var offImgs = wrap.querySelectorAll('img:not([data-wbs-avatar-app]):not([data-wbs-custom])');
-          for (var oi = 0; oi < offImgs.length; oi++) {
-            rememberAvatarImage(offImgs[oi]);
-            offImgs[oi].style.visibility = 'hidden';
-            offImgs[oi].style.display = '';
-          }
-          if (wrap.style.backgroundImage && wrap.style.backgroundImage !== 'none') wrap.style.backgroundImage = 'none';
-        } catch (_) {}
-        var custom = wrap.querySelector('img[data-wbs-custom]');
-        if (custom && custom.getAttribute('src') !== target) custom.remove();
-        if (target) {
-          var app = wrap.querySelector('img[data-wbs-avatar-app]');
-          if (!app) {
-            app = document.createElement('img');
-            app.setAttribute('data-wbs-avatar-app', '1');
-            wrap.appendChild(app);
-          }
-          // 强制全覆盖（兼容旧版残留的 32px 固定尺寸）
-          app.style.width = '100%';
-          app.style.height = '100%';
-          app.style.borderRadius = '50%';
-          app.style.position = 'absolute';
-          app.style.inset = '0';
-          app.style.objectFit = 'cover';
-          if (app.getAttribute('src') !== target) app.setAttribute('src', target);
-        } else {
-          var app2 = wrap.querySelector('img[data-wbs-avatar-app]');
-          if (app2) app2.remove();
-        }
-      }
     }
-    // 头像上传按钮/文件输入位于主题 pane（构建后由 wireThemePane 事件委托处理）
-    // 定时保持：WorkBuddy 渲染/切会话会重置头像 src，2s 检查一次（无条件运行，不依赖按钮）
+
+    // 图标上传按钮/文件输入位于主题 pane（构建后由 wireThemePane 事件委托处理）
+    // 定时保持：宿主重渲染会重建图标选项，2s 重放一次选中态与缩略图（无条件运行，不依赖按钮）
     avatarTimer = setBuildInterval(applyAvatar, 2000);
     setBuildTimeout(applyAvatar, 800);
 
@@ -31359,6 +31968,41 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     /* 头像/增强行 */
     '.wbs-avatar-row{display:flex;align-items:flex-start;flex-wrap:wrap;gap:12px;margin-bottom:10px}.wbs-avatar-custom-list{display:contents}.wbs-avatar-custom{position:relative}.wbs-avatar-add{box-sizing:border-box;display:flex;align-items:center;justify-content:center;flex:0 0 42px;width:42px;height:42px;padding:3px;border:1px dashed var(--wb-border-default);border-radius:10px;background:var(--wb-bg-tertiary);color:var(--wb-icon-secondary);cursor:pointer}.wbs-avatar-add:hover{background:var(--wb-bg-hover)}.wbs-avatar-add:focus-visible,.wbs-avatar-delete:focus-visible{outline:2px solid var(--wb-icon-secondary);outline-offset:2px}.wbs-avatar-delete{position:absolute;top:-6px;right:-6px;display:flex;align-items:center;justify-content:center;width:20px;height:20px;padding:0;border:1px solid var(--wb-border-default);border-radius:50%;background:var(--wb-bg-popover);color:var(--wb-color-text-primary);cursor:pointer;opacity:0;pointer-events:none}.wbs-avatar-custom:hover .wbs-avatar-delete,.wbs-avatar-custom:focus-within .wbs-avatar-delete{opacity:1;pointer-events:auto}',
     '.wbs-tab svg{flex-shrink:0}',
+    /* 头像编辑弹窗：大预览 + 表情/Daddy 色/天线球色选择 */
+    /* 重启资源管理器提示：与面板弹窗同一套变量，深浅色都跟随 */
+    '.wbs-icon-gate-hint{display:flex;align-items:center;gap:7px;margin-top:12px;font-size:12.5px;color:var(--wb-color-text-secondary,#666);cursor:pointer}',
+    '.wbs-icon-gate-hint input{margin:0;accent-color:var(--wb-button-primary-bg,#141416)}',
+    '.wbs-avatar-editor{box-sizing:border-box;width:420px;max-width:calc(100% - 28px);max-height:calc(100% - 28px);display:flex;flex-direction:column}',
+    '.wbs-avatar-editor-body{display:flex;flex-direction:column;gap:12px;overflow-y:auto;margin-bottom:14px;padding:1px 3px 3px;scrollbar-width:none;-ms-overflow-style:none;overscroll-behavior:contain}',
+    '.wbs-avatar-editor-body::-webkit-scrollbar{width:0;height:0}',
+    /* 预览留一圈底色，头像卡片浮在柔光上 */
+    '.wbs-avatar-editor-preview{position:relative;align-self:center;display:flex;align-items:center;justify-content:center;width:128px;height:128px;border-radius:32px;overflow:hidden;background:radial-gradient(120% 100% at 50% 0%,rgba(255,255,255,.16),rgba(255,255,255,0) 68%),#17181d;box-shadow:0 0 0 1px var(--wb-border-subtle,rgba(0,0,0,.1)),0 14px 30px -20px rgba(0,0,0,.65)}',
+    '.wbs-avatar-editor-preview img{display:block;width:108px;height:108px;border-radius:24px;box-shadow:0 10px 22px -14px rgba(0,0,0,.85);transform-origin:50% 60%}',
+    '.wbs-avatar-editor>.wbs-modal-title{font-size:14px;letter-spacing:.01em}',
+    '.wbs-avatar-editor-group{display:flex;flex-direction:column;gap:7px}',
+    '.wbs-avatar-editor-label{display:flex;align-items:center;gap:6px;font-size:12px;font-weight:600;letter-spacing:.01em;color:var(--wb-color-text-secondary,#666)}',
+    '.wbs-avatar-editor-label::before{content:"";width:3px;height:10px;border-radius:2px;background:currentColor;opacity:.32}',
+    '.wbs-avatar-editor-grid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:6px}',
+    '.wbs-avatar-editor-grid.is-swatches{grid-template-columns:repeat(7,minmax(0,1fr));gap:6px}',
+    /* 表情卡：悬停轻抬，选中用细环加右上角圆点，不靠粗描边撑体量 */
+    '.wbs-avatar-editor-face{position:relative;display:flex;min-width:0;flex-direction:column;align-items:center;gap:3px;padding:5px 2px;border:1px solid var(--wb-border-subtle,rgba(0,0,0,.12));border-radius:11px;background:var(--wb-bg-tertiary);color:var(--wb-color-text-secondary,#666);font-size:10px;line-height:1.15;font-family:inherit;cursor:pointer;transition:transform .18s cubic-bezier(.2,.8,.3,1),border-color .18s,background .18s,box-shadow .18s,color .18s}',
+    '.wbs-avatar-editor-face img{display:block;width:32px;height:32px;border-radius:8px;box-shadow:0 0 0 1px color-mix(in srgb,var(--wb-color-text-primary,#000) 14%,transparent),0 4px 10px -6px rgba(0,0,0,.35);transition:transform .18s cubic-bezier(.2,.8,.3,1)}',
+    '.wbs-avatar-editor-face span{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    '.wbs-avatar-editor-face:hover{border-color:var(--wb-border-strong,#bbb);background:var(--wb-bg-hover,var(--wb-bg-tertiary));transform:translateY(-1px)}',
+    '.wbs-avatar-editor-face:hover img{transform:scale(1.06)}',
+    '.wbs-avatar-editor-face:active{transform:scale(.96);transition-duration:.08s}',
+    '.wbs-avatar-editor-face.is-active{border-color:color-mix(in srgb,var(--wb-button-primary-bg,#141416) 70%,transparent);background:color-mix(in srgb,var(--wb-button-primary-bg,#141416) 11%,var(--wb-bg-tertiary));color:var(--wb-color-text-primary,#1f1f1f);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--wb-button-primary-bg,#141416) 70%,transparent),0 8px 18px -12px color-mix(in srgb,var(--wb-button-primary-bg,#141416) 75%,transparent);animation:wbs-avatar-pick .26s cubic-bezier(.2,.8,.3,1)}',
+    '.wbs-avatar-editor-face.is-active::after{content:"";position:absolute;top:5px;right:5px;width:6px;height:6px;border-radius:50%;background:var(--wb-button-primary-bg,#141416);box-shadow:0 0 0 2px var(--wb-bg-tertiary)}',
+    /* 色块：选中环走内阴影不向外扩，配合轻放大与高光 */
+    '.wbs-avatar-editor-swatch{box-sizing:border-box;width:100%;height:26px;padding:0;border:1px solid rgba(0,0,0,.14);border-radius:9px;cursor:pointer;box-shadow:inset 0 1px 0 rgba(255,255,255,.24);transition:transform .18s cubic-bezier(.2,.8,.3,1),box-shadow .18s,border-color .18s}',
+    '.wbs-avatar-editor-swatch:hover{transform:translateY(-1px);border-color:rgba(0,0,0,.3);box-shadow:inset 0 1px 0 rgba(255,255,255,.3),0 5px 12px -8px rgba(0,0,0,.6)}',
+    '.wbs-avatar-editor-swatch:active{transform:scale(.95);transition-duration:.08s}',
+    '.wbs-avatar-editor-swatch.is-active{transform:scale(1.04);border-color:transparent;box-shadow:inset 0 0 0 2px rgba(255,255,255,.92),inset 0 0 0 3px rgba(0,0,0,.55),0 7px 16px -9px rgba(0,0,0,.55);animation:wbs-avatar-pop .26s cubic-bezier(.2,.8,.3,1)}',
+    '.wbs-modal :is(button,input):focus-visible{outline:2px solid var(--wb-accent-blue,#4f86ff);outline-offset:2px}',
+    '.wbs-avatar-editor :is(button,input):focus-visible{outline:2px solid var(--wb-accent-blue,#4f86ff);outline-offset:2px}',
+    '@keyframes wbs-avatar-pick{0%{transform:scale(.94)}55%{transform:scale(1.03)}100%{transform:scale(1)}}',
+    '@keyframes wbs-avatar-pop{0%{transform:scale(.95)}55%{transform:scale(1.07)}100%{transform:scale(1.04)}}',
+    '@media (prefers-reduced-motion:reduce){.wbs-avatar-editor-face,.wbs-avatar-editor-swatch{animation:none;transition:none}}',
     '.wbs-enh-row{display:flex;gap:8px;margin-bottom:8px}',
     '.wbs-enh-tip{font-size:11px;color:var(--wb-icon-tertiary,#999);line-height:1.5;padding:4px 2px 0}',
     /* 账号列表容器 + 退出按钮 */

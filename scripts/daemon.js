@@ -264,6 +264,7 @@ const { createCodeBuddyNative } = require('./codebuddy-native.js');
 const { recoverNativeSession } = require('./codebuddy-native-recovery.js');
 const { createCodeBuddySessionStore } = require('./codebuddy-session-store.js');
 const { classifyTarget, looksLikeWbFamilyTarget, isTargetForProfile, selectPageTarget, selectIdeTargets } = require('./cdp-targets.js');
+const { createAvatarIcon } = require('./avatar-icon.js');
 const { createSessionDb, normalizeSessionIdBatch, parameterCount, SESSION_DB_MISSING, SESSION_DB_UNREADABLE } = require('./session-db.js');
 // 单独取一次：缺库/读不到标记的导入行被测试逐字锁定，不在那一行里追加导出。
 const { invalidateReadCache } = require('./session-db.js');
@@ -379,6 +380,39 @@ if (DETECTED_WORKBUDDY_ROOT && DETECTED_WORKBUDDY_ROOT !== PROFILE.dataRoot) {
   pendingSessionRootNotice = '[sessions] 会话库位于数据目录的嵌套位置，已切换: ' + PROFILE.sessionDb + '（原配置: ' + path.join(configuredRoot, 'workbuddy.db') + '）';
 }
 const DATA_DIR = defaultDataDir();
+// 自定义头像 → 程序图标：产物落 DATA_DIR/avatar-icon，只改 ico/icns、快捷方式与 .desktop
+const AVATAR_ICON = createAvatarIcon({
+  dataDir: DATA_DIR,
+  profile: PROFILE,
+  platform: process.platform,
+  scriptsDir: __dirname,
+  log,
+});
+// 窗口图标（HICON）每次启动都会回到程序自带图标，所以配置存在时在启动后重新贴一次，
+// 用户不用再点一次「生成」。这里必须走异步 apply（内部用 spawn 调 powershell / rcedit），
+// applySync 是 spawnSync，会把整个事件循环按住十几秒。
+// 8000ms 时窗口常常还没建出来（apply 返回 platforms.windows === false，且 cdp.port 可能还是 0），
+// 只有这种情况才在启动后 20 秒补跑一次；补跑仍失败就静默放弃，不排第三次。
+if (process.platform === 'win32') {
+  try {
+    if (AVATAR_ICON.readConfig()) {
+      const startedAt = Date.now();
+      const heal = (delayMs, canRetry) => {
+        const timer = setTimeout(() => {
+          Promise.resolve()
+            .then(() => AVATAR_ICON.apply({ cdpPort: cdp.port || 0 }))
+            .then((result) => {
+              const platforms = (result && result.platforms) || {};
+              if (canRetry && platforms.windows === false) heal(Math.max(0, 20000 - (Date.now() - startedAt)), false);
+            })
+            .catch(() => {});
+        }, delayMs);
+        if (timer.unref) timer.unref();
+      };
+      heal(8000, true);
+    }
+  } catch (_) {}
+}
 // 本地跨账号会话检索：独立索引库，绝不写入官方 sessions.db。
 // listSessions 只读取未删除、非后台自动化会话的元数据；正文由索引器按需读取 JSONL。
 const SESSION_SEARCH = createSessionSearch({
@@ -4632,6 +4666,154 @@ function cdpActivatePage() {
     });
   };
   return raw().then(() => new Promise((r) => setTimeout(r, 60)));
+}
+
+/* ================= 自定义头像光栅化 =================
+ * SVG → PNG 不引第三方库：借用客户端自己的调试端口，在**新建的隐藏 target** 里渲染，
+ * 用 Page.captureScreenshot 按每个尺寸各截一张。整个过程不碰用户当前页面（不注入、
+ * 不导航、不改 DOM），失败时上层直接标记 png:false，绝不伪造位图。
+ */
+const AVATAR_SVG_MAX_BYTES = 200 * 1024;
+const AVATAR_RASTER_SIZES = [512, 256, 128, 64, 48, 32, 16];
+
+// 面板会把 SVG 直接画成多尺寸 PNG 一起提交（{size: dataURL}）。
+// 这条路径不依赖调试端口，是图标写入的主通道；CDP 只作为旧客户端的兜底。
+function decodeAvatarPngs(input) {
+  const out = [];
+  if (!input || typeof input !== 'object') return out;
+  for (const key of Object.keys(input)) {
+    const size = Number(key);
+    const value = input[key];
+    if (!Number.isFinite(size) || !AVATAR_RASTER_SIZES.includes(size)) continue;
+    if (typeof value !== 'string') continue;
+    const matched = /^data:image\/png;base64,([A-Za-z0-9+/=]+)$/.exec(value.trim());
+    if (!matched) continue;
+    try {
+      out.push({ size, png: Buffer.from(matched[1], 'base64') });
+    } catch (_) {}
+  }
+  return out;
+}
+
+// 最小 CDP 客户端：只用于截图，命令超时后 reject，连接关闭后不再等待
+function openCdpSocket(wsUrl) {
+  return new Promise((resolve, reject) => {
+    let socket = null;
+    try { socket = new WebSocketCtor(wsUrl); } catch (error) { reject(error); return; }
+    const pending = new Map();
+    let seq = 0;
+    let opened = false;
+    const connectTimer = setTimeout(() => {
+      try { socket.close(); } catch (_) {}
+      reject(new Error('CDP 连接超时'));
+    }, 4000);
+    const failAll = (message) => {
+      for (const [id, entry] of pending) {
+        clearTimeout(entry.timer);
+        pending.delete(id);
+        try { entry.reject(new Error(message)); } catch (_) {}
+      }
+    };
+    const send = (method, params = {}, sessionId) => new Promise((res, rej) => {
+      const id = ++seq;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        rej(new Error('CDP 命令超时: ' + method));
+      }, 6000);
+      pending.set(id, { resolve: res, reject: rej, timer });
+      try {
+        const payload = sessionId ? { id, method, params, sessionId } : { id, method, params };
+        socket.send(JSON.stringify(payload));
+      } catch (error) {
+        pending.delete(id);
+        clearTimeout(timer);
+        rej(error);
+      }
+    });
+    socket.onopen = () => {
+      clearTimeout(connectTimer);
+      opened = true;
+      resolve({ send, close: () => { try { socket.close(); } catch (_) {} } });
+    };
+    socket.onmessage = (ev) => {
+      let msg = null;
+      try { msg = JSON.parse(ev.data); } catch (_) { return; }
+      const entry = msg && pending.get(msg.id);
+      if (!entry) return;
+      pending.delete(msg.id);
+      clearTimeout(entry.timer);
+      if (msg.error) entry.reject(new Error(msg.error.message || 'CDP 命令失败'));
+      else entry.resolve(msg.result || {});
+    };
+    socket.onerror = () => {
+      clearTimeout(connectTimer);
+      if (!opened) reject(new Error('CDP WebSocket 连接失败'));
+      failAll('CDP 连接失败');
+    };
+    socket.onclose = () => {
+      clearTimeout(connectTimer);
+      if (!opened) reject(new Error('CDP 连接已关闭'));
+      failAll('CDP 连接已断开');
+    };
+  });
+}
+
+function avatarSvgDocument(svg) {
+  // 让 svg 铺满视口，viewBox 负责等比缩放；背景透明，ico/icns 里保留圆角
+  return '<!doctype html><html><head><meta charset="utf-8"><style>'
+    + 'html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:transparent}'
+    + 'svg{width:100%;height:100%;display:block}'
+    + '</style></head><body>' + svg + '</body></html>';
+}
+
+// 返回 [{ size, png }]，拿不到的尺寸跳过；整体失败时抛错由调用方降级
+async function rasterizeAvatarSvg(svg, sizes = AVATAR_RASTER_SIZES) {
+  if (!WebSocketCtor) throw new Error('当前 Node 运行时没有 WebSocket');
+  const port = cdp.port || await findCdpEndpoint();
+  if (!port) throw new Error('未发现客户端调试端口');
+  const versionRes = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(2000) });
+  const version = await versionRes.json();
+  const browserWs = String((version && version.webSocketDebuggerUrl) || '');
+  if (!isLoopbackWebSocketUrl(browserWs)) throw new Error('客户端调试端点不是本机回环地址');
+  const session = await openCdpSocket(browserWs);
+  const shots = [];
+  let targetId = '';
+  try {
+    const created = await session.send('Target.createTarget', {
+      url: 'about:blank', width: 512, height: 512, background: true,
+    });
+    targetId = String((created && created.targetId) || '');
+    if (!targetId) throw new Error('无法创建渲染目标');
+    const attached = await session.send('Target.attachToTarget', { targetId, flatten: true });
+    const sessionId = String((attached && attached.sessionId) || '');
+    if (!sessionId) throw new Error('无法附加渲染目标');
+    await session.send('Page.enable', {}, sessionId).catch(() => {});
+    const tree = await session.send('Page.getFrameTree', {}, sessionId);
+    const frameId = tree && tree.frameTree && tree.frameTree.frame && tree.frameTree.frame.id;
+    if (!frameId) throw new Error('渲染目标没有主 frame');
+    await session.send('Page.setDocumentContent', { frameId, html: avatarSvgDocument(svg) }, sessionId);
+    for (const size of sizes) {
+      const pixels = Math.max(1, Math.round(Number(size) || 0));
+      try {
+        await session.send('Emulation.setDeviceMetricsOverride', {
+          width: pixels, height: pixels, deviceScaleFactor: 1, mobile: false,
+        }, sessionId);
+        const shot = await session.send('Page.captureScreenshot', {
+          format: 'png',
+          fromSurface: true,
+          clip: { x: 0, y: 0, width: pixels, height: pixels, scale: 1 },
+        }, sessionId);
+        const png = Buffer.from(String((shot && shot.data) || ''), 'base64');
+        if (png.length) shots.push({ size: pixels, png });
+      } catch (error) {
+        log(`[avatar] ${pixels}px 渲染失败: ${error.message}`);
+      }
+    }
+  } finally {
+    if (targetId) await session.send('Target.closeTarget', { targetId }).catch(() => {});
+    session.close();
+  }
+  return shots;
 }
 
 async function connectCdp() {
@@ -15622,6 +15804,77 @@ function handleApi(req, res) {
     );
   }
 
+  // 自定义头像 → 程序图标（ico/icns + 快捷方式/桌面条目）
+  if (req.method === 'GET' && p === '/api/avatar-icon') {
+    try {
+      return json(res, 200, { ok: true, ...AVATAR_ICON.readState() });
+    } catch (_) {
+      return json(res, 200, { ok: true, config: null, png: null });
+    }
+  }
+
+  if (req.method === 'POST' && p === '/api/avatar-icon') {
+    return readBody(req).then(async (body) => {
+      const payload = body && typeof body === 'object' ? body : {};
+      const svg = typeof payload.svg === 'string' ? payload.svg : '';
+      const trimmed = svg.trim();
+      if (!trimmed) return json(res, 400, { ok: false, error: '缺少头像 SVG 内容' });
+      if (!trimmed.startsWith('<svg')) return json(res, 400, { ok: false, error: '头像内容不是 SVG' });
+      if (Buffer.byteLength(svg, 'utf8') >= AVATAR_SVG_MAX_BYTES) {
+        return json(res, 400, { ok: false, error: '头像 SVG 超过 200KB 上限' });
+      }
+      const config = {
+        expr: typeof payload.expr === 'string' ? payload.expr : '',
+        shell: typeof payload.shell === 'string' ? payload.shell : '',
+        ball: typeof payload.ball === 'string' ? payload.ball : '',
+        avatarId: typeof payload.avatarId === 'string' ? payload.avatarId : '',
+      };
+      // 优先用面板自己画好的位图；只有旧客户端没带 pngs 时才回落到调试端口截图
+      let shots = decodeAvatarPngs(payload.pngs);
+      if (!shots.length) {
+        try {
+          shots = await rasterizeAvatarSvg(trimmed, AVATAR_RASTER_SIZES);
+        } catch (error) {
+          log('[avatar] SVG 光栅化失败: ' + error.message);
+        }
+      }
+      const saved = AVATAR_ICON.save({ svg, config, pngs: shots });
+      if (!saved.png) {
+        return json(res, 200, {
+          ok: true,
+          png: false,
+          applied: {},
+          needsAdmin: false,
+          note: '请求里没有可用的 PNG 位图，且无法通过调试端口光栅化，图标暂未变更',
+        });
+      }
+      const result = await AVATAR_ICON.apply({ cdpPort: cdp.port || 0 });
+      const notes = [...result.notes];
+      if (!saved.ico || !saved.icns) notes.push('部分尺寸位图缺失，ICO/ICNS 已按可用尺寸写入');
+      return json(res, 200, {
+        ok: true,
+        png: true,
+        applied: result.platforms,
+        needsAdmin: !!result.needsAdmin,
+        note: notes.join('；'),
+      });
+    }).catch((error) => json(res, 400, { ok: false, error: (error && error.message) || '头像图标生成失败' }));
+  }
+
+  if (req.method === 'POST' && p === '/api/avatar-icon/reset') {
+    // 重置失败不向前端抛错：原始图标恢复是尽力而为，界面只需知道已清除自定义产物
+    return AVATAR_ICON.reset({ cdpPort: cdp.port || 0 })
+      .catch((error) => { log('[avatar] 重置失败: ' + ((error && error.message) || error)); })
+      .then(() => json(res, 200, { ok: true }));
+  }
+
+  if (req.method === 'POST' && p === '/api/avatar-icon/restart-explorer') {
+    // Windows 专用：重建资源管理器以清 exe 图标缓存；其它平台直接返回成功
+    return AVATAR_ICON.restartExplorer()
+      .then((r) => json(res, 200, { ok: !!(r && r.ok), skipped: !!(r && r.skipped) }))
+      .catch((error) => json(res, 200, { ok: false, error: (error && error.message) || String(error) }));
+  }
+
   if (req.method === 'GET' && p === '/api/automations/capabilities') {
     return json(res, 200, { ok: true, schemaVersion: AUTOMATION_SCHEMA_VERSION, supportedSchemaVersions: [1, 2, 3], capabilities: AUTOMATION_CAPABILITIES.filter(item => item.available !== false), protocolZh: automationCapabilityText('zh'), protocolEn: automationCapabilityText('en') });
   }
@@ -20696,3 +20949,7 @@ process.on('SIGINT', () => {
   process.exit(0);
 });
 process.on('exit', releaseDaemonLock);
+// 退出兜底：客户端升级或安装器覆盖图标后，退出时把自定义头像图标再应用一次。
+// applySync 走默认预算（700ms），只做同步文件操作与一次带 700ms 超时的快捷方式刷新，
+// 不碰窗口图标与 rcedit；失败静默。
+process.on('exit', () => { try { AVATAR_ICON.applySync(); } catch (_) {} });

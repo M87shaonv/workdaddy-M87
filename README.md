@@ -111,7 +111,7 @@ node scripts/check-test-inventory.js
 node --test --test-timeout=120000 scripts/test/*.test.js
 ```
 
-当前基线：641 项测试、60 个测试文件。只有 `scripts/test/` 顶层的 `*.test.js` 会被收集。
+当前基线：746 项测试、65 个测试文件。只有 `scripts/test/` 顶层的 `*.test.js` 会被收集。
 
 推送前可在本地启用门禁：
 
@@ -126,6 +126,18 @@ git config core.hooksPath .githooks
 - 发布前校验安装包哈希、便携包文件和 `SHA256SUMS.txt`；Linux 与 macOS 额外校验包信息。
 - 同版本重复推送时跳过构建，只跑校验；需要重建时手动运行 Release 工作流并勾选 `force_release`。
 - 版本号必须与 README 和 `DAEMON_BUILD_ID` 一致。
+
+### Gitee 镜像与发行版
+
+国内更新源把 Gitee 当 GitHub 不可达时的备源，daemon 读 `https://gitee.com/M87monster/workdaddy-M87/releases/latest` 与 `releases/download/<tag>/<file>`。Gitee 的仓库镜像只同步分支、标签和提交，不镜像发行版，所以流水线自己补两件事：
+
+- `mirror-gitee-refs`：把 `origin` 的全部分支和 tag 非强制推送到 Gitee，分叉时报错而不是覆盖。
+- `publish-gitee`：复用已发布的 GitHub Release 资产，创建或更新 Gitee 发行版并上传附件，最后匿名回读确认下载地址与 daemon 口径一致。
+- 新版本发布时新建发行版并按 `--keep 1` 删掉旧版本的整条发行版（站点上只留最新一个）；同版本重跑只补缺的附件，同名附件跳过；勾 `force_release` 重建时带 `--replace-existing` 删了重传。附件体积与 GitHub 不一致时也会自动替换，避免站点上留着旧包和旧 `SHA256SUMS.txt`。
+
+配额决定范围：Gitee 社区版单仓库附件总量 1GB、单附件 100MB，而三平台 25 个资产一个版本就约 1.02GB（Windows 424MB、Linux 282MB、macOS 318MB）。因此镜像 Windows 的 12 个资产加 macOS 的 4 个 dmg，再加 `SHA256SUMS.txt`，合计约 741MB（最大单包 79.5MB）；Linux 的 8 个 deb 只在 GitHub 发布。按 `--keep 1` 先删掉旧版本的整条发行版再上传，站点上只保留最新一个版本。要再放开 Linux 前先确认配额，全量会被预算校验直接拦下。
+
+启用方式：在 GitHub 仓库 Settings 的 Secrets 里新建 `GITEE_TOKEN`，值为 Gitee 私人令牌并勾选 `projects`；可选仓库变量 `GITEE_REPO` 覆盖默认仓库 `M87monster/workdaddy-M87`。没配令牌时该链路跳过并在运行摘要里说明，不影响 GitHub 发布。已有版本要在 Gitee 补发，手动运行 Release 工作流并勾选 `gitee_backfill`。
 
 ## 许可
 
