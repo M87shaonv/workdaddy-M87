@@ -142,8 +142,16 @@ test('daemon 的解析路径接入自愈，环境变量显式覆盖仍然失败�
 // 只按名字枚举会把国际版实体进程认成本产品的运行安装：随后路径自愈会把本产品的
 // workbuddy-target.json 改写成国际版目录，退出客户端还会回「没有进程属于已验证
 // 安装目录」。判据只用「安装根里有没有对方独占的启动桩」这一条确凿证据。
+// CI 的 %TEMP% 是 8.3 短名（C:\Users\RUNNER~1\...），而 realpathSync.native 会把
+// 同一次安装展开成长名（C:\Users\runneradmin\...）。拿 os.tmpdir() 的原始字符串去
+// 和产品解析出来的路径比，必然不等——这是断言写错，不是产品选错目录。
+// 临时根统一先归一，两侧都按 realpath 形态比较。
+function tempDir(prefix) {
+  return fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+}
+
 function buildInstallLayout() {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'workdaddy-owner-'));
+  const tmp = tempDir('workdaddy-owner-');
   const cnRoot = path.join(tmp, 'WorkBuddy');
   const aiRoot = path.join(tmp, 'WorkBuddyAI');
   const versionDir = (root) => path.join(root, 'versions', '5.13.0');
@@ -182,7 +190,7 @@ test('国际版目录里的同名实体进程按安装归属排除', () => {
 });
 
 test('便携布局没有启动桩时不能因缺少自身证据被误杀', () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'workdaddy-portable-'));
+  const tmp = tempDir('workdaddy-portable-');
   try {
     const portable = path.join(tmp, 'Portable', 'WorkBuddy-app.exe');
     fs.mkdirSync(path.dirname(portable), { recursive: true });
