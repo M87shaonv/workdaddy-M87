@@ -11855,6 +11855,18 @@ async function dedupeSharedPoolSpaces(reason = 'shared-pool-spaces') {
     'SELECT id, user_id, name, primary_folder_path, create_folder_path, pinned, sort_order, status, deleted_at, created_at, updated_at, last_activity_at FROM spaces;'
   );
   if (spaces.length < 2) return { groups: 0, removed: 0, sessions: 0, automations: 0, folders: 0 };
+  // 分组键是「路径 + 账号」，所以只有在 spaces 还分属多个账号时，合并才只清理
+  // 同一账号内的真正重复。共享池开启后归属已统一到当前账号，此时同路径的多条
+  // 空间来自不同账号，各自有不同的显示名、置顶与排序：按路径合并会把它们压成
+  // 一条，侧边栏的分组会整片消失。这种情况下不合并，保留各自的记录。
+  const ownerIds = new Set();
+  for (const space of spaces) ownerIds.add(String(space.user_id || ''));
+  if (ownerIds.size < 2) {
+    if (sharedSessionPoolEnabled()) {
+      log(`[${reason}] 空间已归属同一账号 跳过按路径合并 保留 ${spaces.length} 条工作区`);
+      return { groups: 0, removed: 0, sessions: 0, automations: 0, folders: 0 };
+    }
+  }
   const counts = new Map();
   const sessionCountRows = await sqliteQuery(
     "SELECT space_id, COUNT(*) AS n FROM sessions WHERE space_id IS NOT NULL AND space_id <> '' GROUP BY space_id;"
@@ -12337,13 +12349,14 @@ async function migrateSharedPoolOwnershipExclusive(targetUid, reason = 'shared-p
   if (sessionMoves || spaceMoves || eventMoves) {
     log(`[${reason}] 会话归属迁移 -> ${target.slice(0, 8)} sessions=${sessionMoves} spaces=${spaceMoves} events=${eventMoves}`);
   }
-  let spaceDedupe = null;
-  try {
-    spaceDedupe = await dedupeSharedPoolSpaces(reason + '-spaces');
-  } catch (error) {
-    log(`[${reason}] 重复工作区合并失败: ${error.message}`);
-  }
-  return { sessions: sessionMoves, spaces: spaceMoves, events: eventMoves, spaceDedupe };
+  // 归并重复工作区必须在 UPDATE spaces.user_id 之前完成。旧实现放在迁移之后，
+  // 此时三个账号的同路径空间已经被改写成同一个 user_id，spaceGroupKey 里的
+  // |user:<uid> 再也区分不开它们，于是一次性把 127 条空间并成 44 条：被删空间
+  // 下的会话虽然改挂到保留的那条，但空间名、置顶、排序全部丢失，用户看到的是
+  // 侧边栏分组整片消失、会话跑到别人账号的工作区里。
+  // 现在由调用方在迁移前先按「路径 + 账号」正确处理各自账号内的重复，这里不再
+  // 兜底重跑——幂等性也比原来强：重复执行不会再删掉任何空间。
+  return { sessions: sessionMoves, spaces: spaceMoves, events: eventMoves, spaceDedupe: null };
 }
 
 // CodeDaddy 的开启流程比 WorkBuddy 短：会话正文本来就按账号分目录存放
@@ -12496,12 +12509,23 @@ async function enableSharedSessionPool(options = {}) {
     // 下次启动的对齐会再跑一次。
     let migrated = null;
     let warning = '';
+    // 按账号合并重复工作区必须在归属迁移之前：此刻各空间还挂在各自账号下，
+    // 只会清理同一账号内的真正重复，不同账号的同路径工作区各自保留。
+    // 迁移之后所有空间都归当前账号，账号维度已经丢失，再按路径合并就会把
+    // 三个账号的工作区压成一条（实测 127 条并成 44 条，侧边栏分组整片消失）。
+    let spaceDedupe = null;
+    try {
+      spaceDedupe = await dedupeSharedPoolSpaces('shared-pool-enable-spaces');
+    } catch (error) {
+      log('[shared-pool] 重复工作区合并失败 将在下次开启时重试: ' + error.message);
+    }
     try {
       migrated = await migrateSharedPoolOwnership(uid, 'shared-pool-enable');
     } catch (error) {
       warning = '归属迁移失败 将在下次启动或切号时自动重试: ' + error.message;
       log('[shared-pool] ' + warning);
     }
+    if (migrated && spaceDedupe) migrated.spaceDedupe = spaceDedupe;
     let dedupeWarning = '';
     let deduped = { removed: 0, kept: 0, branches: 0, freedBytes: 0, at: Date.now() };
     try {
