@@ -9869,7 +9869,7 @@ async function rollbackImportedSessions(created, createdSpaces) {
       created: (Array.isArray(created) ? created : []).map((item) => ({ id: String(item.id), uid: String(item.uid || '') })),
       createdSpaces: (Array.isArray(createdSpaces) ? createdSpaces : []).map(String),
     });
-    throw new Error('导入失败且回滚未完成 请恢复备份或重试补偿 ' + failures[0].message);
+    throw new Error('导入失败且回滚未完成 请恢复备份或重试补偿 ' + String((failures[0] || {}).message || ''));
   }
 }
 

@@ -184,8 +184,18 @@ async function preflight(checks) {
     ok: false,
     error: String(error && error.message || error),
   }))));
-  const failed = results.filter((item) => !item || item.ok !== true);
-  return { ok: failed.length === 0, checks: results, failed };
+  // 检查函数漏了 return 时会得到 undefined。以前只有 failed 里保留它，调用方读
+  // failed[0].error 就抛 TypeError，日志与用户看到的都变成「reading 'error'」。
+  // 这里统一补成 @preflight:undefined，调用方永远拿到可读的失败对象。
+  const normalized = results.map((item) => {
+    if (!item || typeof item !== 'object') {
+      return { name: '预检', ok: false, error: '@preflight:undefined' };
+    }
+    if (item.ok === true) return item;
+    return { ...item, name: String(item.name || '预检'), ok: false, error: String(item.error || '@preflight:no-error') };
+  });
+  const failed = normalized.filter((item) => item.ok !== true);
+  return { ok: failed.length === 0, checks: normalized, failed };
 }
 
 // ---------------------------------------------------------------------------
