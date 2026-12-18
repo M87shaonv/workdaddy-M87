@@ -36,8 +36,14 @@ test('预检：返回 false 或空错误时补出可读原因', async () => {
   assert.equal(result.failed[1].error, '@preflight:no-error');
 });
 
-test('daemon 两处失败项读取都带兜底', () => {
+test('daemon 的会话预检失败文案统一走 sessionPreflightErrorMessage', () => {
   const source = fs.readFileSync(path.join(SCRIPT_DIR, 'daemon.js'), 'utf8');
-  assert.equal(source.includes('ready.failed[0].error'), false, '不能再裸取 failed[0].error');
-  assert.equal(source.includes("(ready.failed[0] || {}).error"), true);
+  // 只断言契约（统一经过兜底函数），不再比对具体写法：
+  // 导入、删除两处预检都可能被重构，写死内联表达式会误报。
+  assert.equal(source.includes('failed[0].error'), false, '不能再裸取 failed[0].error');
+  const defined = /function sessionPreflightErrorMessage\(ready\)/;
+  assert.match(source, defined, '兜底函数必须存在');
+  const calls = source.match(/sessionPreflightErrorMessage\(ready\)/g) || [];
+  // 至少两处调用：导入（new Error(...)）与删除路由（json 409）。
+  assert.ok(calls.length >= 2, '导入与删除两处预检都必须走统一兜底，实际 ' + calls.length + ' 处');
 });

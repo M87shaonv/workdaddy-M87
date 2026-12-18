@@ -19820,19 +19820,30 @@ async function deleteSessionCopiesTransactional(rows) {
   } catch (error) {
     // 一旦提交成功，op 已经关闭：此时再回滚只会抛「操作已结束」，把真正失败的
     // 那一步顶掉，日志与面板都只剩这句无关的报错。提交后失败只记录，不再回滚。
+    // 抛出来的不一定是 Error（字符串、undefined 都可能），赋值前先确认类型，
+    // 否则这里会再抛一次 TypeError 把原始原因彻底盖掉。
     if (typeof op.isCommitted === 'function' && op.isCommitted()) {
       log('[sessions-delete] 提交后收尾失败 操作=' + String(op.id || '') + ' 原因=' + String(error && error.message || error));
-      error.committed = true;
+      if (error && typeof error === 'object') error.committed = true;
       throw error;
     }
     try {
       const result = await op.rollback(handlers);
       if (!result.ok) {
-        error.message = String(error.message || error) + ' 回滚未完成 已锁定写入 请恢复备份或重试补偿';
+        if (error && typeof error === 'object') error.message = String(error.message || error) + ' 回滚未完成 已锁定写入 请恢复备份或重试补偿';
       }
     } catch (rollbackError) {
-      // 回滚自身失败不能顶替原始错误，只作为附加信息保留。
-      error.rollbackError = String(rollbackError && rollbackError.message || rollbackError);
+      // 回滚自身失败不能静默吞掉：路由日志只打 error.message，挂在属性上等于看不见。
+      // 显式记一条日志，再把摘要追加到 message 末尾——原始错误保持在最前面。
+      const rollbackReason = String(rollbackError && rollbackError.message || rollbackError);
+      log('[sessions-delete] 回滚自身失败 操作=' + String(op.id || '') + ' 原因=' + rollbackReason);
+      if (error && typeof error === 'object') {
+        if (Object.isExtensible(error)) error.rollbackError = rollbackReason;
+        // 追加而不是重写：原始错误必须留在 message 最前面。
+        try {
+          error.message = String(error.message || error) + ' 回滚自身失败 请恢复备份或重试补偿（' + rollbackReason + '）';
+        } catch (_) {}
+      }
     }
     throw error;
   }

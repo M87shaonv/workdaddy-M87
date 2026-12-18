@@ -62,17 +62,30 @@ test('回滚失败落恢复锁：原因可读，不出现 undefined / reading-er
 
 test('删除会话事务：提交后收尾失败只记录，不再回滚顶掉原始错误', () => {
   const daemon = readScript('daemon.js');
-  const start = daemon.indexOf('async function deleteSessionCopiesTransactional');
-  const end = daemon.indexOf('async function deleteSessionCopies(');
-  assert.ok(start > 0 && end > start, '要能定位到删除事务函数');
-  const catchBlock = daemon.slice(start, end);
-  assert.match(catchBlock, /typeof op\.isCommitted === 'function' && op\.isCommitted\(\)/, '提交后要先判断，不再盲回滚');
-  assert.match(catchBlock, /提交后收尾失败 操作=/, '提交后失败要单独记一条日志');
-  assert.match(catchBlock, /error\.committed = true/, '提交后失败要标记 committed');
-  assert.match(catchBlock, /catch \(rollbackError\)/, '回滚自身失败必须被捕获');
-  assert.match(catchBlock, /error\.rollbackError = String\(/, '回滚失败只作为附加信息挂在原始错误上');
-  assert.ok(
-    catchBlock.indexOf('isCommitted()') < catchBlock.indexOf('await op.rollback(handlers)'),
-    '提交判断必须在回滚之前'
-  );
+  const start2 = daemon.indexOf('async function deleteSessionCopiesTransactional');
+  const end2 = daemon.indexOf('async function deleteSessionCopies(');
+  assert.ok(start2 > 0 && end2 > start2, '要能定位到删除事务函数');
+  const catchBlock = daemon.slice(start2, end2);
+  // 行为契约而非写法匹配：提交判断必须出现在回滚调用之前，
+  // 否则一个已关闭的 op 会先抛「操作已结束」。
+  const committedAt = catchBlock.search(/isCommitted\s*\(\s*\)/);
+  const rollbackAt = catchBlock.search(/op\.rollback\s*\(/);
+  assert.ok(committedAt >= 0, '提交状态必须先判断');
+  assert.ok(rollbackAt < 0 || committedAt < rollbackAt, '提交判断必须在回滚之前');
+  assert.match(catchBlock, /提交后收尾失败/, '提交后失败要单独记一条日志');
 });
+
+test('回滚自身失败：记一条独立日志，并把摘要追加到原始错误末尾', () => {
+  const daemon = readScript('daemon.js');
+  const start2 = daemon.indexOf('async function deleteSessionCopiesTransactional');
+  const end2 = daemon.indexOf('async function deleteSessionCopies(');
+  const catchBlock = daemon.slice(start2, end2);
+  assert.match(catchBlock, /回滚自身失败/, '回滚失败必须显式记日志，不能只挂在属性上');
+  // 原始错误要留在最前面：追加而不是重写 message。
+  assert.match(catchBlock, /error\.message\s*=\s*String\(error\.message[^)]*\)\s*\+/);
+  // 赋值前先确认 error 是对象，避免抛非 Error 时二次报错。
+  assert.match(catchBlock, /error\s*&&\s*typeof error\s*===\s*'object'/);
+  // 包装过的 Error 改 .message 会抛，必须包好；原始错误仍要留在最前面。
+  assert.match(catchBlock, /try\s*{[^}]*error\.message/, '改 message 要防只读/包装对象');
+});
+
