@@ -19816,9 +19816,21 @@ async function deleteSessionCopiesTransactional(rows) {
     }
     return { deleted: ids.length, filesRemoved, rulesRemoved };
   } catch (error) {
-    const result = await op.rollback(handlers);
-    if (!result.ok) {
-      error.message = String(error.message || error) + ' 回滚未完成 已锁定写入 请恢复备份或重试补偿';
+    // 一旦提交成功，op 已经关闭：此时再回滚只会抛「操作已结束」，把真正失败的
+    // 那一步顶掉，日志与面板都只剩这句无关的报错。提交后失败只记录，不再回滚。
+    if (typeof op.isCommitted === 'function' && op.isCommitted()) {
+      log('[sessions-delete] 提交后收尾失败 操作=' + String(op.id || '') + ' 原因=' + String(error && error.message || error));
+      error.committed = true;
+      throw error;
+    }
+    try {
+      const result = await op.rollback(handlers);
+      if (!result.ok) {
+        error.message = String(error.message || error) + ' 回滚未完成 已锁定写入 请恢复备份或重试补偿';
+      }
+    } catch (rollbackError) {
+      // 回滚自身失败不能顶替原始错误，只作为附加信息保留。
+      error.rollbackError = String(rollbackError && rollbackError.message || rollbackError);
     }
     throw error;
   }

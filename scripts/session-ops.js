@@ -466,7 +466,11 @@ async function rollbackJournal(dataDir, journal, handlers) {
   log.updatedAt = new Date().toISOString();
   if (failures.length) {
     log.stage = STAGES.RECOVERY_REQUIRED;
-    log.error = failures[0].error;
+    // 失败项缺失时不能让这里自己抛错：回滚阶段抛出的 TypeError 会覆盖真正的
+    // 失败原因，用户与日志都只剩一句「reading 'error'」。
+    const first = (failures && failures[0]) || {};
+    const firstError = String(first.error || '未知失败');
+    log.error = firstError;
     writeJsonAtomic(journalPath(dataDir, log.id), log);
     writeRecovery(dataDir, {
       opId: log.id,
@@ -474,8 +478,8 @@ async function rollbackJournal(dataDir, journal, handlers) {
       title: log.title,
       stage: log.stage,
       at: Date.now(),
-      error: '回滚未完成 ' + failures[0].error,
-      entryIndex: failures[0].index,
+      error: '回滚未完成 ' + firstError,
+      entryIndex: first.index,
     });
     return { ok: false, failures };
   }
@@ -709,6 +713,9 @@ function createOperation(options) {
     recordMeta,
     commit,
     rollback,
+    // 已提交的操作不可再回滚：调用方据此跳过 rollback，避免它抛出的
+    // 「操作已结束」把提交后真正失败的步骤顶掉。
+    isCommitted: () => closed && journal.stage === STAGES.COMMITTED,
   };
 }
 
