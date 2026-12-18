@@ -19572,10 +19572,12 @@ async function sessionDataPreflight(options = {}) {
   if (options.lock !== false) checks.push(() => sessionOps.checkNoRecoveryLock(DATA_DIR));
   checks.push(() => sessionOps.checkTableColumns((sql) => sqliteQuery(sql), 'sessions', ['id', 'user_id', 'cwd']));
   // 模型切换事件表是后期新增能力：旧库没有这张表时相关迁移/清理都跳过，不算结构不兼容。
-  // 每个检查必须返回 { name, ok: true } 或 checkTableColumns 的结果：preflight 把返回
-  // undefined 的检查当失败项，失败项再取 .error 会抛 TypeError，导致删除/导入全挂。
+  // 跳过的分支也必须 return 一个 ok:true 的报告：漏 return 会解析成 undefined，
+  // 被 preflight 当成失败项，删除与导入会被永久拦在预检这一步。
   checks.push(async () => {
-    if (!(await hasSessionModelSwitchEventsTable())) return { name: '表结构 session_model_switch_events', ok: true };
+    if (!(await hasSessionModelSwitchEventsTable())) {
+      return { name: '表结构 session_model_switch_events', ok: true, skipped: '表不存在，本项跳过' };
+    }
     return sessionOps.checkTableColumns((sql) => sqliteQuery(sql), 'session_model_switch_events', ['session_id', 'user_id']);
   });
   // CodeDaddy 没有 spaces / space_folders 两张表，属已知差异，按能力裁剪；
