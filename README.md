@@ -6,7 +6,7 @@
 
 - **仓库**：[M87shaonv/workdaddy-M87](https://github.com/M87shaonv/workdaddy-M87)
 - **镜像**：[M87monster/workdaddy-M87](https://gitee.com/M87monster/workdaddy-M87)
-- 当前版本：`5.2.0.18`，`DAEMON_BUILD_ID = release-5.2.0.18-official-space-groups`
+- 当前版本：`5.2.0.19`，`DAEMON_BUILD_ID = release-5.2.0.19-official-space-groups`
 - **产品标识**：WorkDaddy 为 `workbuddy-cn`，WorkDaddy AI 为 `workbuddy-ai`，CodeDaddy CN 为 `codebuddy-cn`，CodeDaddy 为 `codebuddy-intl`
 - **适配客户端**：WorkBuddy、WorkBuddy AI、WorkBuddy Code CN（IDE 1.122.1 / genie 5.1.0）、WorkBuddy Code
 - **支持平台**：Windows 10/11、macOS 11+、Linux amd64 / arm64
@@ -164,7 +164,7 @@ node --test --test-timeout=120000 scripts/test/*.test.js
 
 ```powershell
 powershell -File scripts/build-windows-native.ps1
-powershell -File scripts/build-win-release.ps1 -Version 5.2.0.18
+powershell -File scripts/build-win-release.ps1 -Version 5.2.0.19
 ```
 
 **单产品与其它平台构建**：
