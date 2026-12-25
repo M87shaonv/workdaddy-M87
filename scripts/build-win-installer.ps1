@@ -71,6 +71,7 @@ if (-not $IsccPath -or -not (Test-Path -LiteralPath $IsccPath -PathType Leaf)) {
 
 $stageRoot = Join-Path ([IO.Path]::GetTempPath()) ('workdaddy-installer-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $stageRoot | Out-Null
+$runtimeTemp = ''
 try {
   Expand-Archive -LiteralPath $zipPath -DestinationPath $stageRoot -Force
   $scriptsPayload = Join-Path $stageRoot 'scripts'
@@ -115,6 +116,40 @@ try {
   if (-not $stagedVersionMatch.Success -or $stagedVersionMatch.Groups[1].Value -ne $version) {
     throw "ZIP 内部 daemon 版本与安装器版本不一致: $($stagedVersionMatch.Groups[1].Value) != $version"
   }
+  # Windows 轻量运行时更新包：只包含 scripts/ 下的应用运行文件，剔除内置 Node、
+  # 启动/更新/安装脚本、构建工具 exe 与图标；安装目录里的 runtime/node、启动器与更新脚本保持不变。
+  $runtimeZip = Join-Path $OutputDirectory ("$assetPrefix-Runtime-$version.zip")
+  $runtimeTemp = Join-Path $OutputDirectory ("$assetPrefix-Runtime-$version.zip.tmp")
+  if (Test-Path -LiteralPath $runtimeTemp) { Remove-Item -LiteralPath $runtimeTemp -Force }
+  if (Test-Path -LiteralPath $runtimeZip) { Remove-Item -LiteralPath $runtimeZip -Force }
+  Add-Type -AssemblyName System.IO.Compression
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $runtimeArchive = [IO.Compression.ZipFile]::Open($runtimeTemp, 'Create')
+  try {
+    foreach ($file in (Get-ChildItem -LiteralPath $scriptsPayload -Recurse -File)) {
+      $relative = $file.FullName.Substring($scriptsPayload.Length).TrimStart('\')
+      if (-not $relative) { continue }
+      if ($relative -match '(?i)^runtime(\\|/)') { continue }
+      if ($relative -notmatch '\\' -and $relative -match '(?i)\.(exe|ps1|cmd|vbs|ico)$') { continue }
+      $zipRelative = 'scripts/' + ($relative -replace '\\', '/')
+      [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+        $runtimeArchive, $file.FullName, $zipRelative, [IO.Compression.CompressionLevel]::Optimal
+      ) | Out-Null
+    }
+  } finally {
+    $runtimeArchive.Dispose()
+  }
+  $probeArchive = [IO.Compression.ZipFile]::OpenRead($runtimeTemp)
+  try {
+    foreach ($requiredRuntime in @('scripts/daemon.js', 'scripts/inject.js', 'scripts/profiles.js', 'scripts/update-service.js', 'scripts/profile-id.txt')) {
+      if (-not $probeArchive.GetEntry($requiredRuntime)) { throw "轻量更新包缺少 $requiredRuntime" }
+    }
+    if ($probeArchive.GetEntry('scripts/runtime/node/node.exe')) { throw '轻量更新包不能包含内置 Node 运行时' }
+    if ($probeArchive.GetEntry('scripts/apply-update.ps1')) { throw '轻量更新包不能包含更新脚本自身' }
+    if ($probeArchive.GetEntry('scripts/rcedit-x64.exe')) { throw '轻量更新包不能包含构建工具 exe' }
+  } finally {
+    $probeArchive.Dispose()
+  }
   $iss = Join-Path $scriptsRoot 'win\workdaddy.iss'
   $args = @(
     "/DAppVersion=$version",
@@ -145,9 +180,19 @@ try {
     throw "Portable artifact is missing or empty: $portable"
   }
   Write-Host "Created $portable"
+  # 轻量更新包放到最后落盘：ISCC 或便携包校验失败时 finally 只清临时文件，
+  # 输出目录里不会留下新的 Runtime 包冒充成功产物。
+  Move-Item -LiteralPath $runtimeTemp -Destination $runtimeZip -Force
+  if (-not (Test-Path -LiteralPath $runtimeZip -PathType Leaf) -or (Get-Item -LiteralPath $runtimeZip).Length -le 0) {
+    throw "Runtime artifact is missing or empty: $runtimeZip"
+  }
+  Write-Host "Created $runtimeZip"
 } finally {
   if (Test-Path -LiteralPath $stageRoot) {
     Remove-Item -LiteralPath $stageRoot -Recurse -Force -ErrorAction SilentlyContinue
+  }
+  if ($runtimeTemp -and (Test-Path -LiteralPath $runtimeTemp)) {
+    Remove-Item -LiteralPath $runtimeTemp -Force -ErrorAction SilentlyContinue
   }
   # 构建失败时暂存 ZIP 不再具有发布意义，清理掉；成功路径中它已被改名为便携版。
   if (Test-Path -LiteralPath $zipPath -PathType Leaf) {

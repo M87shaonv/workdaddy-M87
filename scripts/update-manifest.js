@@ -31,6 +31,7 @@ function manifestSlots(version) {
     if (!product || !product.assetPrefix || !product.packageName) continue;
     slots.push({ productId: id, platform: 'windows', slot: 'setup', name: `${product.assetPrefix}-Setup-${version}.exe` });
     slots.push({ productId: id, platform: 'windows', slot: 'portable', name: `${product.assetPrefix}-Portable-${version}.zip` });
+    slots.push({ productId: id, platform: 'windows', slot: 'runtime', name: `${product.assetPrefix}-Runtime-${version}.zip` });
     for (const arch of LINUX_ARCHES) {
       slots.push({ productId: id, platform: 'linux', slot: arch, name: `${product.assetPrefix}_${version}_${arch}.deb` });
     }

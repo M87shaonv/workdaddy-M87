@@ -23,7 +23,7 @@ const VERSION = '5.2.0.10';
 const TAG = 'v' + VERSION;
 const PRODUCTS = ['WorkDaddy-CN', 'WorkDaddy-AI', 'CodeDaddy-CN', 'CodeDaddy-AI'];
 const ALL_ASSETS = [
-  ...PRODUCTS.flatMap((p) => [`${p}-Setup-${VERSION}.exe`, `${p}-Portable-${VERSION}.zip`]),
+  ...PRODUCTS.flatMap((p) => [`${p}-Setup-${VERSION}.exe`, `${p}-Portable-${VERSION}.zip`, `${p}-Runtime-${VERSION}.zip`]),
   ...PRODUCTS.flatMap((p) => ['amd64', 'arm64'].map((arch) => `${p}_${VERSION}_${arch}.deb`)),
   ...PRODUCTS.map((p) => `${p.toLowerCase()}-${VERSION}.dmg`),
   'update-manifest.json', CHECKSUM_ASSET,
@@ -31,17 +31,17 @@ const ALL_ASSETS = [
 
 test('资产筛选按平台与版本，只取受管文件', () => {
   const win = selectAssets(ALL_ASSETS, { version: VERSION, platforms: 'windows' });
-  assert.equal(win.uploads.length, 10);
+  assert.equal(win.uploads.length, 14);
   const windows = win.uploads.filter((name) => name !== CHECKSUM_ASSET && name !== 'update-manifest.json');
-  assert.equal(windows.length, 8);
-  windows.forEach((name) => assert.match(name, /-(?:Setup|Portable)-5\.2\.0\.10\.(?:exe|zip)$/i));
+  assert.equal(windows.length, 12);
+  windows.forEach((name) => assert.match(name, /-(?:Setup|Portable|Runtime)-5\.2\.0\.10\.(?:exe|zip)$/i));
   assert.ok(win.uploads.includes('update-manifest.json'));
   assert.ok(!win.uploads.some((name) => /\.(?:deb|dmg)$/.test(name)));
   const count = (platforms, ext) => selectAssets(ALL_ASSETS, { version: VERSION, platforms })
     .uploads.filter((name) => name.endsWith(ext)).length;
   assert.equal(count('linux', '.deb'), 8);
   assert.equal(count('macos', '.dmg'), 4);
-  assert.equal(selectAssets(ALL_ASSETS, { version: VERSION, platforms: 'windows,linux,macos' }).uploads.length, 22);
+  assert.equal(selectAssets(ALL_ASSETS, { version: VERSION, platforms: 'windows,linux,macos' }).uploads.length, 26);
   const extra = ALL_ASSETS.concat(['workdaddy-Setup-5.2.0.9.exe', 'build-win.log', 'M87shaonv-workdaddy-M87-v5.2.0.10.zip']);
   const filtered = selectAssets(extra, { version: VERSION, platforms: 'windows' });
   assert.ok(!filtered.uploads.includes('workdaddy-Setup-5.2.0.9.exe') && !filtered.uploads.includes('build-win.log'));
@@ -51,7 +51,8 @@ test('配额守卫按实际体积拦截超额上传', () => {
   const files = ALL_ASSETS.map((name) => ({
     name,
     size: name.endsWith('.dmg') ? 79 * 1024 * 1024 : name.endsWith('.deb') ? 35 * 1024 * 1024
-      : name.includes('-Setup-') ? 29 * 1024 * 1024 : name.includes('-Portable-') ? 41 * 1024 * 1024 : 4096,
+      : name.includes('-Setup-') ? 29 * 1024 * 1024 : name.includes('-Portable-') ? 41 * 1024 * 1024
+        : name.includes('-Runtime-') ? 2 * 1024 * 1024 : 4096,
   }));
   assert.throws(() => assertBudget(files, 600 * 1024 * 1024), (e) => e.quota === true && /附件预算/.test(e.message));
   const windows = files.filter((f) => isManagedAssetName(f.name, VERSION) &&

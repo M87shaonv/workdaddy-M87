@@ -108,6 +108,8 @@ function selectReleaseAsset(release, options) {
   if (!packageName) return null;
   const version = releaseVersion(release);
   if (!version || !Array.isArray(release && release.assets)) return null;
+  // 轻量运行时包只允许由 update-manifest.json 显式提供（带 SHA-256），不做文件名猜测。
+  if (opts.runtime === true) return null;
   if (opts.deb === true) {
     const arch = linuxDebArch(opts.arch);
     if (!arch) return null;
@@ -152,7 +154,7 @@ function selectReleaseAsset(release, options) {
 const UPDATE_MANIFEST_ASSET = 'update-manifest.json';
 const UPDATE_MANIFEST_SCHEMA = 1;
 const MANIFEST_PLATFORM_SLOTS = {
-  windows: ['setup', 'portable'],
+  windows: ['setup', 'portable', 'runtime'],
   linux: ['amd64', 'arm64'],
   macos: ['dmg'],
 };
@@ -212,7 +214,10 @@ function selectManifestEntry(manifest, options) {
   if (!isPlainObject(product)) return null;
   let platform;
   let slot;
-  if (opts.deb === true) {
+  if (opts.runtime === true) {
+    platform = 'windows';
+    slot = 'runtime';
+  } else if (opts.deb === true) {
     platform = 'linux';
     slot = linuxDebArch(opts.arch);
   } else if (opts.dmg === true) {

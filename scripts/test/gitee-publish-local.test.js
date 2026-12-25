@@ -17,7 +17,7 @@ const { CHECKSUM_ASSET } = require('../gitee-release-sync.js');
 const VERSION = '5.2.0.10'; const TAG = 'v' + VERSION;
 const PRODUCTS = ['WorkDaddy-CN', 'WorkDaddy-AI', 'CodeDaddy-CN', 'CodeDaddy-AI'];
 const ASSETS = [
-  ...PRODUCTS.flatMap((p) => [`${p}-Setup-${VERSION}.exe`, `${p}-Portable-${VERSION}.zip`]),
+  ...PRODUCTS.flatMap((p) => [`${p}-Setup-${VERSION}.exe`, `${p}-Portable-${VERSION}.zip`, `${p}-Runtime-${VERSION}.zip`]),
   ...PRODUCTS.flatMap((p) => [`${p}_${VERSION}_amd64.deb`, `${p}_${VERSION}_arm64.deb`]),
   ...PRODUCTS.map((p) => `${p.toLowerCase()}-${VERSION}.dmg`), 'update-manifest.json', CHECKSUM_ASSET,
 ];
@@ -54,7 +54,7 @@ test('参数解析与令牌来源', () => {
 
 test('GitHub Release 资产按构建矩阵核对齐全', () => {
   const ok = planGiteeAssets({ release: fakeRelease(), version: VERSION, platforms: 'windows,macos' });
-  assert.equal(ok.names.length, 12, 'Windows 8 个 + macOS 4 个');
+  assert.equal(ok.names.length, 16, 'Windows 12 个 + macOS 4 个');
   assert.ok(ok.names.includes('WorkDaddy-AI-Setup-5.2.0.10.exe') && ok.names.includes('WorkDaddy-CN-Setup-5.2.0.10.exe'));
   assert.ok(ok.names.includes('workdaddy-cn-5.2.0.10.dmg'));
   assert.ok(!ok.names.some((name) => name.endsWith('.deb')), 'Linux deb 不进 Gitee');
@@ -178,7 +178,7 @@ test('入口：预演不要求令牌，缺少令牌时给出配置路径', async
     },
   });
   assert.equal(code, 0, errors.join('\n'));
-  assert.ok(logs.some((line) => line.includes('预演 tag=' + TAG)) && logs.some((line) => line.includes('需从 GitHub 下载 12 个')));
+  assert.ok(logs.some((line) => line.includes('预演 tag=' + TAG)) && logs.some((line) => line.includes('需从 GitHub 下载 16 个')));
   const missingErrors = [];
   const missingCode = await main(['--version', VERSION], {
     log: () => {}, errorLog: (line) => missingErrors.push(line), env: {}, tokenFiles: [],

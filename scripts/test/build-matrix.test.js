@@ -11,24 +11,24 @@ const profiles = require('../profiles.js');
 
 const repoRoot = path.join(__dirname, '..', '..');
 
-test('四个产品与 20 个三平台发布资产完全匹配且不重复', () => {
+test('四个产品与 24 个三平台发布资产完全匹配且不重复', () => {
   const result = checkBuildMatrix();
   assert.equal(result.ok, true, result.errors.join('; '));
   assert.deepEqual(result.profiles.sort(), [...EXPECTED_PROFILES].sort());
-  assert.equal(result.assets.length, 8, 'Windows：4 产品 × Setup/Portable');
+  assert.equal(result.assets.length, 12, 'Windows：4 产品 × Setup/Portable/Runtime');
   assert.equal(result.linuxAssets.length, 8);
   assert.equal(result.macAssets.length, 4);
-  assert.equal(result.allAssets.length, 20);
-  assert.equal(new Set(result.allAssets).size, 20);
+  assert.equal(result.allAssets.length, 24);
+  assert.equal(new Set(result.allAssets).size, 24);
 });
 
 test('三平台资产统一用区域后缀命名，不再产出旧名或别名副本', () => {
   const result = checkBuildMatrix({ version: '9.9.9.9' });
   assert.deepEqual(result.assets, [
-    'WorkDaddy-CN-Setup-9.9.9.9.exe', 'WorkDaddy-CN-Portable-9.9.9.9.zip',
-    'WorkDaddy-AI-Setup-9.9.9.9.exe', 'WorkDaddy-AI-Portable-9.9.9.9.zip',
-    'CodeDaddy-CN-Setup-9.9.9.9.exe', 'CodeDaddy-CN-Portable-9.9.9.9.zip',
-    'CodeDaddy-AI-Setup-9.9.9.9.exe', 'CodeDaddy-AI-Portable-9.9.9.9.zip',
+    'WorkDaddy-CN-Setup-9.9.9.9.exe', 'WorkDaddy-CN-Portable-9.9.9.9.zip', 'WorkDaddy-CN-Runtime-9.9.9.9.zip',
+    'WorkDaddy-AI-Setup-9.9.9.9.exe', 'WorkDaddy-AI-Portable-9.9.9.9.zip', 'WorkDaddy-AI-Runtime-9.9.9.9.zip',
+    'CodeDaddy-CN-Setup-9.9.9.9.exe', 'CodeDaddy-CN-Portable-9.9.9.9.zip', 'CodeDaddy-CN-Runtime-9.9.9.9.zip',
+    'CodeDaddy-AI-Setup-9.9.9.9.exe', 'CodeDaddy-AI-Portable-9.9.9.9.zip', 'CodeDaddy-AI-Runtime-9.9.9.9.zip',
   ]);
   assert.deepEqual(result.linuxAssets, [
     'WorkDaddy-CN_9.9.9.9_amd64.deb', 'WorkDaddy-CN_9.9.9.9_arm64.deb',
@@ -73,8 +73,9 @@ test('资产清单与 BUILD_PRODUCTS/packageNameFor 同源', () => {
     assert.equal(products[id].assetPrefix.toLowerCase(), products[id].packageName);
     assert.ok(names.includes(`${products[id].assetPrefix}-Setup-1.2.3.exe`), `${id}: 缺少 Setup`);
     assert.ok(names.includes(`${products[id].assetPrefix}-Portable-1.2.3.zip`), `${id}: 缺少 Portable`);
+    assert.ok(names.includes(`${products[id].assetPrefix}-Runtime-1.2.3.zip`), `${id}: 缺少 Runtime`);
   }
-  assert.equal(names.length, 8);
+  assert.equal(names.length, 12);
 });
 
 test('非法版本判定失败，干净检出没有 release 暂存树时不误报', () => {

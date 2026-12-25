@@ -3,14 +3,14 @@
 
 // 本机发布 Gitee 发行版（CI 不再同步 Gitee）。
 //
-// 背景：GitHub 托管 runner 跨境直传 Gitee 实测只有约 50KB/s，604MB 资产
+// 背景：GitHub 托管 runner 跨境直传 Gitee 实测只有约 50KB/s，约 610MB 资产
 // 需要一个多小时且会撞上作业超时，所以 `.github/workflows/release-windows.yml`
 // 只负责构建并发布 GitHub Release；版本在 GitHub 发布完成后，在本机执行：
 //
 //   node scripts/gitee-publish-local.js --version 5.2.0.13
 //
 // 脚本依次完成：
-//   1. 读取 GitHub Release 元数据，核对 12 个 Windows/macOS 资产齐全（Linux deb 不上 Gitee）；
+//   1. 读取 GitHub Release 元数据，核对 16 个 Windows/macOS 资产齐全（Linux deb 不上 Gitee）；
 //   2. 优先复用本机 release/windows、release/macos 下与 GitHub 资产摘要一致的文件，
 //      缺失或摘要不一致时从 GitHub Release 下载到 release/.cache/gitee-publish/<tag>/；
 //   3. 按实际上传文件重新生成 SHA256SUMS.txt（Gitee 附件没有 digest，必须随包上传）；

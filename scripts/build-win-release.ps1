@@ -138,13 +138,17 @@ function Invoke-WindowsInstallerBuild {
   }
   $setup = Join-Path $OutputDirectory "$AssetPrefix-Setup-$ReleaseVersion.exe"
   $portable = Join-Path $OutputDirectory "$AssetPrefix-Portable-$ReleaseVersion.zip"
+  $runtime = Join-Path $OutputDirectory "$AssetPrefix-Runtime-$ReleaseVersion.zip"
   if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) {
     throw "未找到生成的安装包: $setup"
   }
   if (-not (Test-Path -LiteralPath $portable -PathType Leaf)) {
     throw "未找到生成的便携包: $portable"
   }
-  return $setup, $portable
+  if (-not (Test-Path -LiteralPath $runtime -PathType Leaf)) {
+    throw "未找到生成的轻量更新包: $runtime"
+  }
+  return $setup, $portable, $runtime
 }
 
 try {
@@ -230,18 +234,19 @@ try {
     # 每个产品只产出一套文件名（统一后缀产品名），不再生成小写包名或别名副本。
     $expectedPackages += "${assetPrefix}-Setup-${Version}.exe"
     $expectedPackages += "${assetPrefix}-Portable-${Version}.zip"
+    $expectedPackages += "${assetPrefix}-Runtime-${Version}.zip"
     Invoke-WindowsZipBuild -Bash $bash -Profile $profile -ReleaseVersion $Version -CachedPython $PythonPath -GoExecutable $GoPath
     $packages += Invoke-WindowsInstallerBuild -Profile $profile -AssetPrefix $assetPrefix -ReleaseVersion $Version -Compiler $iscc
   }
   $actualPackages = @(Get-ChildItem -LiteralPath $OutputDirectory -File |
-    Where-Object { $_.Name -like "*-Setup-$Version.exe" -or $_.Name -like "*-Portable-$Version.zip" } |
+    Where-Object { $_.Name -like "*-Setup-$Version.exe" -or $_.Name -like "*-Portable-$Version.zip" -or $_.Name -like "*-Runtime-$Version.zip" } |
     ForEach-Object { $_.Name })
   if ($actualPackages.Count -ne $expectedPackages.Count -or @(Compare-Object $expectedPackages $actualPackages).Count -ne 0) {
-    throw "发布产物必须与矩阵中的 Setup/Portable 完全一致，实际: $($actualPackages -join ', ')"
+    throw "发布产物必须与矩阵中的 Setup/Portable/Runtime 完全一致，实际: $($actualPackages -join ', ')"
   }
 
   Write-Host "`n============================================================"
-  Write-Host "Windows 双版本 Setup.exe / Portable.zip 生成完成（版本 $Version）"
+  Write-Host "Windows Setup.exe / Portable.zip / Runtime.zip 生成完成（版本 $Version）"
   foreach ($package in $packages) {
     $item = Get-Item -LiteralPath $package
     Write-Host ("{0}  ({1:N0} bytes)" -f $item.FullName, $item.Length)

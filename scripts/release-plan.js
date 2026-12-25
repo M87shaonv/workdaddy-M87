@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 'use strict';
 
-// 一次完整 Release 应包含：Windows 4 产品 × Setup/Portable 共 8 个包、
+// 一次完整 Release 应包含：Windows 4 产品 × Setup/Portable/Runtime 共 12 个包、
 // Linux 4 产品 × amd64/arm64 共 8 个 deb、macOS 4 个 dmg，再加 SHA256SUMS.txt
-// 与 update-manifest.json（客户端更新清单），共 22 个资产；Windows 不发布别名副本。
-const EXPECTED_ASSETS = 22;
+// 与 update-manifest.json（客户端更新清单），共 26 个资产；Windows 不发布别名副本。
+const EXPECTED_ASSETS = 26;
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:\.\d+)?$/;
 
 // 发布判定：
