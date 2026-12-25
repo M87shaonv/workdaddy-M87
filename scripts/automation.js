@@ -1368,6 +1368,36 @@ async function executeTask(taskInput, options = {}) {
   }
 }
 
+/** 程序安装的内置任务 ID：automation-builtins.json 里带 managed 标记的条目（旧版 marker 为 true）。 */
+function managedBuiltinTaskIds(dataDir) {
+  try {
+    const markers = JSON.parse(fs.readFileSync(path.join(dataDir, 'automation-builtins.json'), 'utf8')) || {};
+    return new Set(Object.keys(markers).filter((id) => markers[id] === true || !!(markers[id] && markers[id].managed === true)));
+  } catch (_) {
+    return new Set();
+  }
+}
+
+/** 切换内置签到任务的启用状态（设置导入用）：只动程序安装的内置任务，不碰用户自建任务，
+ *  避免一次启用多个签到任务产生重复请求；本机没有内置签到任务时返回 skipped 由调用方按已跳过处理。 */
+function setCheckinAutomationEnabled(dataDir, enabled) {
+  if (typeof enabled !== 'boolean') return { applied: false, changed: false, count: 0, reason: 'invalid' };
+  const managed = managedBuiltinTaskIds(dataDir);
+  const tasks = readAutomations(dataDir);
+  const selected = tasks.filter((task) => task && managed.has(String(task.id || '')) && isTaskCompatible(task) && stepsContainCheckin(task.steps));
+  if (!selected.length) return { applied: false, changed: false, count: 0, skipped: true, reason: 'no-checkin-task' };
+  let changed = false;
+  for (const task of selected) {
+    if (task.enabled !== enabled) {
+      task.enabled = enabled;
+      task.updatedAt = Date.now();
+      changed = true;
+    }
+  }
+  if (changed) writeAutomations(dataDir, tasks);
+  return { applied: true, changed, count: selected.length };
+}
+
 module.exports = {
   isSupportedTaskSchema,
   isTaskCompatible,
@@ -1378,6 +1408,7 @@ module.exports = {
   validateSchedule,
   taskNeedsPanelClosed,
   stepsContainCheckin,
+  setCheckinAutomationEnabled,
   taskIsPassiveCleanup,
   builtinAutomationPresetFiles,
   installBuiltinTask,
