@@ -220,3 +220,23 @@ test('宿主退出或写盘瞬间没有登录文件时静默等待，不反复�
   assert.match(logs[0], /登录文件暂不可用/);
   assert.equal(logs.some((line) => /触发备份失败/.test(line)), false, '宿主未登录不是备份失败');
 });
+
+test('手动备份入口先同步最新登录位再备份，迁移到 auth 目录后仍读新文件', () => {
+  const syncBlock = extract(daemonSource, 'function syncActiveAuthFile() {', '\nsyncActiveAuthFile();');
+  const routeBlock = extract(daemonSource, "  if (req.method === 'POST' && p === '/api/backup') {", "  if (req.method === 'POST' && p === '/api/switch') {");
+  const order = [];
+  const sandbox = {
+    AUTH_FILE: 'C:/old/path/workbuddy-desktop.info',
+    PROFILE: { kind: 'workbuddy' },
+    resolveAuthFileNow: () => { order.push('resolve'); return 'C:/data/auth/workbuddy-desktop.info'; },
+    DATA_DIR: 'C:/data',
+    log: () => {},
+    backupCurrent: () => { order.push('backup:' + sandbox.AUTH_FILE); return { accountId: 'u1', nickname: '主号' }; },
+    json: (res, status, payload) => ({ status, payload }),
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(syncBlock + '\nfunction handleBackup(req, p, res) {' + routeBlock + '\n}', sandbox);
+  const out = sandbox.handleBackup({ method: 'POST' }, '/api/backup', {});
+  assert.deepEqual(order, ['resolve', 'backup:C:/data/auth/workbuddy-desktop.info'], '备份前必须先解析最新登录位');
+  assert.deepEqual(JSON.parse(JSON.stringify(out)), { status: 200, payload: { ok: true, uid: 'u1', nickname: '主号' } });
+});

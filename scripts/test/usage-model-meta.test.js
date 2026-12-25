@@ -105,6 +105,31 @@ test('模型行信息：折扣期折后价与说明、免费额度角标、活�
   api.setCatalog([]);
 });
 
+test('免费额度耗尽或转积分后模型列表不再挂免费标签，夜间折扣不受影响', () => {
+  api.setNow(thursdayAt(13, 0));
+  api.ctx.modelMeta = { 'free-with-promo': { at: Number.MAX_SAFE_INTEGER, value: { rate: 0, discount: false, discountLabel: '' } } };
+  api.setCatalog([
+    { id: 'free-with-promo', name: '免费活动模型', freeId: 'free-with-promo', remainPercent: 0, status: 'exhausted', promotions: [{ zh: '限时免费', en: 'Free for a limited time' }] },
+    { id: 'credit-model', name: '积分模型', freeId: 'credit-model', remainPercent: 0, status: 'exhausted', creditUsing: true, promotions: [{ zh: '限时免费', en: 'Free for a limited time' }] },
+    { id: 'free-active', name: '免费模型', freeId: 'free-active', remainPercent: 100, status: 'normal', badges: [{ label: '限时免费', color: '#FF0000' }] },
+    { id: 'night-model', name: '夜间模型', remainPercent: 0, status: 'exhausted', promotions: [{ zh: '夜间折扣', en: 'Off-peak discount' }] },
+  ]);
+  assert.equal(api.usageModelRowInfo({ modelId: 'free-with-promo', modelName: '免费活动模型' }).tag, '', '免费额度耗尽后不挂免费标签');
+  assert.equal(api.usageModelRowInfo({ modelId: 'credit-model', modelName: '积分模型' }).tag, '', '转积分口径不挂限时免费标签');
+  assert.equal(api.usageModelRowInfo({ modelId: 'free-active', modelName: '免费模型' }).tag, '限时免费', '免费额度还在时保留活动标签');
+  assert.equal(api.usageModelRowInfo({ modelId: 'night-model', modelName: '夜间模型' }).tag, '夜间折扣', '夜间折扣是付费折扣不受影响');
+  api.setCatalog([
+    { id: 'pair-free', name: '配对模型', freeId: 'pair-free', paidId: 'pair-paid', remainPercent: 0, status: 'exhausted', promotions: [{ zh: '限时免费', en: 'Free for a limited time' }] },
+    { id: 'pair-paid', name: '配对模型', freePairId: 'pair-free', freeRemainPercent: 0, freeStatus: 'exhausted', remainPercent: null, promotions: [{ zh: '限时免费', en: 'Free for a limited time' }] },
+    { id: 'live-free', name: '活跃模型', freeId: 'live-free', paidId: 'live-paid', remainPercent: 100, status: 'normal', promotions: [{ zh: '限时免费', en: 'Free for a limited time' }] },
+    { id: 'live-paid', name: '活跃模型', freePairId: 'live-free', freeRemainPercent: 100, freeStatus: 'normal', limitReason: 6004, limitResetAt: Date.now() + 3600000, promotions: [{ zh: '限时免费', en: 'Free for a limited time' }] },
+  ]);
+  assert.equal(api.usageModelRowInfo({ modelId: 'pair-paid', modelName: '配对模型' }).tag, '', '免费额度耗尽时付费配对模型也不挂限时免费');
+  assert.equal(api.usageModelRowInfo({ modelId: 'live-paid', modelName: '活跃模型' }).tag, '限时免费', '免费额度还在时付费行积分限流不影响限时免费标签');
+  api.setCatalog([]);
+  api.ctx.modelMeta = {};
+});
+
 test('模型表按真实对话次数降序排序', () => {
   const models = api.usageMessageModels({ models: [
     { modelId: 'a', modelName: 'A', calls: 2, tokens: 900 },

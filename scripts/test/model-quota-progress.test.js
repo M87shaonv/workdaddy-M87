@@ -27,7 +27,7 @@ function quotaSandbox(options = {}) {
     accountCreditCache: { get: () => ({}) }, syncCurrentCreditUsage: async () => {},
     CREDIT_USAGE_STORE: {
       listModelRateLimits: async () => ({ [uid]: options.rateLimits || [] }),
-      listModelUsage: async () => ({}), listModelQuotaCycles: async () => ({}),
+      listModelUsage: async () => options.modelUsage || ({}), listModelQuotaCycles: async () => ({}),
       listModelQuotaEstimates: async () => options.ownEstimates || {},
       listAllModelQuotaEstimates: async () => { calls.listAll += 1; return options.allEstimates || {}; },
       listModelCreditTotals: async (ownerUid, from, to) => {
@@ -41,7 +41,7 @@ function quotaSandbox(options = {}) {
   vm.runInContext(daemonSource.slice(start, end), sandbox);
   sandbox.loadModelQuotaCatalog = async () => options.catalog || { lines: [], models: [] };
   sandbox.loadModelQuotaProgress = async () => options.progress || [];
-  sandbox.modelQuotaDayTokenTotals = async () => new Map();
+  sandbox.modelQuotaDayTokenTotals = async () => new Map(Object.entries(options.dayTokens || {}));
   sandbox.modelQuotaWindowTokenTotals = async (ownerUid, window) => {
     calls.tokenWindows.push({ uid: ownerUid, window });
     return (options.windowTokenTotals || (() => ({})))(ownerUid, window) || {};
@@ -71,7 +71,118 @@ test('免费额度行、进度记录与共享归属归一化', () => {
   assert.equal(low.remainPercent, 19); assert.equal(low.status, 'low'); assert.equal(low.resetAt, 0);
   const exhausted = helpers.normalizeModelQuotaRecord({ model: 'hy4flash-free', percent: 100, reset_at: 10 });
   assert.equal(exhausted.remainPercent, 0); assert.equal(exhausted.status, 'exhausted');
+  const creditUsing = helpers.normalizeModelQuotaRecord({ model: 'hy4flash-free', percent: 100, reset_at: 10, status: 'creditUsing' });
+  assert.equal(creditUsing.status, 'creditUsing');
   for (const bad of [null, {}, { percent: 10 }, { model: 'x', percent: 'abc' }, { model: 'x', percent: -1 }]) assert.equal(helpers.normalizeModelQuotaRecord(bad), null);
+});
+
+test('模型目录优先走官方 console 路径，旧路径失败时回退，鉴权失败不重试', async () => {
+  const calls = [];
+  const h = quotaSandbox();
+  const payload = { code: 0, data: { productFeaturesConfig: { ModelRateLimitCap: { lines: [{ freeId: 'hy4flash-free', paidId: 'hy4flash', displayName: 'Hy4 flash' }] } }, models: [{ id: 'hy4flash-free', name: 'Hy4 flash', credits: 'x0.00' }] } };
+  h.sandbox.fetch = async (url) => { calls.push(url); return { ok: true, status: 200, json: async () => payload }; };
+  const catalog = await h.sandbox.fetchModelQuotaCatalog('token');
+  assert.equal(calls.length, 1);
+  assert.match(calls[0], /\/console\/enterprises\/personal\/models$/);
+  assert.equal(catalog.lines.length, 1); assert.equal(catalog.models.length, 1);
+
+  calls.length = 0;
+  h.sandbox.fetch = async (url) => {
+    calls.push(url);
+    if (/\/console\//.test(url)) return { ok: false, status: 404, json: async () => ({}) };
+    return { ok: true, status: 200, json: async () => payload };
+  };
+  const fallback = await h.sandbox.fetchModelQuotaCatalog('token');
+  assert.equal(calls.length, 2);
+  assert.match(calls[1], /\/v2\/enterprises\/personal\/models$/);
+  assert.equal(fallback.models.length, 1);
+
+  calls.length = 0;
+  h.sandbox.fetch = async (url) => { calls.push(url); return { ok: false, status: 401, json: async () => ({}) }; };
+  await assert.rejects(() => h.sandbox.fetchModelQuotaCatalog('token'), (error) => error.expired === true);
+  assert.equal(calls.length, 1, '鉴权失败直接抛出交给续期重试');
+});
+
+test('免费行与付费配对行带出独立积分额度、免费重置时间与 creditUsing 状态', async () => {
+  const now = Date.now();
+  const resetAt = Math.floor((now + 3 * 3600000) / 1000) * 1000;
+  const catalog = {
+    lines: [{ freeId: 'deepseek-v4.1-flash', paidId: 'deepseek-v4.1-flash-sg', displayName: 'DeepSeek-V4.1-Flash' }],
+    models: helpers.normalizeModelQuotaModels({ models: [
+      { id: 'deepseek-v4.1-flash', name: 'DeepSeek-V4.1-Flash', credits: 'x0.00' },
+      { id: 'deepseek-v4.1-flash-sg', name: 'DeepSeek-V4.1-Flash', credits: 'x0.11' },
+    ] }),
+  };
+  const progress = [helpers.normalizeModelQuotaRecord({ model: 'deepseek-v4.1-flash', percent: 100, reset_at: Math.round(resetAt / 1000), status: 'exhausted' })];
+  const freeSandbox = quotaSandbox({ now, catalog, progress });
+  const freeResult = await freeSandbox.sandbox.resolveModelQuotaForCurrentAccount();
+  const freeRow = freeResult.models.find((m) => m.id === 'deepseek-v4.1-flash');
+  const paidRow = freeResult.models.find((m) => m.id === 'deepseek-v4.1-flash-sg');
+  assert.equal(freeRow.remainPercent, 0); assert.equal(freeRow.status, 'exhausted');
+  assert.equal(freeRow.freeResetAt, resetAt); assert.equal(freeRow.creditPercent, null);
+  assert.equal(freeRow.creditUsing, false, '还没花过积分时保留免费额度耗尽提示');
+  assert.equal(freeRow.creditSpent, 0);
+  assert.equal(paidRow.freePairId, 'deepseek-v4.1-flash'); assert.equal(paidRow.freeResetAt, resetAt);
+  assert.equal(paidRow.freeRemainPercent, 0); assert.equal(paidRow.freeStatus, 'exhausted');
+  assert.equal(paidRow.creditPercent, null); assert.equal(paidRow.creditQuota, null);
+  assert.equal(paidRow.creditSpent, 0);
+
+  const withPaidUsage = quotaSandbox({ now, catalog, progress,
+    creditTotals: () => ({ 'deepseek-v4.1-flash-sg': { used: 95, count: 3 } }),
+  });
+  const spentFree = (await withPaidUsage.sandbox.resolveModelQuotaForCurrentAccount()).models.find((m) => m.id === 'deepseek-v4.1-flash');
+  assert.equal(spentFree.creditSpent, 95);
+  assert.equal(spentFree.creditUsing, true, '免费额度耗尽后只要花过积分就切积分额度口径');
+
+  const withEstimate = quotaSandbox({ now, catalog, progress,
+    ownEstimates: { 'deepseek-v4.1-flash-sg': { quotaCredit: 500, quotaTokens: 800000, tokensMetric: 2, windowStart: now - 86400000, windowEnd: now - 3600000, resetAt: now - 3600000 } },
+    creditTotals: () => ({ 'deepseek-v4.1-flash-sg': { used: 125, count: 3 } }),
+  });
+  const estPaid = (await withEstimate.sandbox.resolveModelQuotaForCurrentAccount()).models.find((m) => m.id === 'deepseek-v4.1-flash-sg');
+  assert.equal(estPaid.creditPercent, 75);
+  assert.equal(estPaid.creditQuota, 500);
+  assert.equal(estPaid.creditQuotaTokens, 800000);
+
+  const limited = quotaSandbox({ now, catalog, progress,
+    rateLimits: [{ modelId: 'deepseek-v4.1-flash-sg', reasonCode: 6004, observedAt: now - 1000, resetAt: now + 600000 }],
+  });
+  const limitedPaid = (await limited.sandbox.resolveModelQuotaForCurrentAccount()).models.find((m) => m.id === 'deepseek-v4.1-flash-sg');
+  assert.equal(limitedPaid.creditPercent, 0, '积分额度也撞到 6004 时才是整体限流');
+
+  const usingProgress = [helpers.normalizeModelQuotaRecord({ model: 'deepseek-v4.1-flash', percent: 100, reset_at: Math.round(resetAt / 1000), status: 'creditUsing' })];
+  const using = quotaSandbox({ now, catalog, progress: usingProgress });
+  const usingFree = (await using.sandbox.resolveModelQuotaForCurrentAccount()).models.find((m) => m.id === 'deepseek-v4.1-flash');
+  assert.equal(usingFree.status, 'creditUsing');
+  assert.equal(usingFree.creditUsing, true);
+  assert.equal(usingFree.creditPercent, null, '没有积分估值时不假装满额');
+});
+
+test('免费行没有 6004 估值时按官方剩余百分比与本周期已用 token 反推悬浮额度', async () => {
+  const now = Date.parse('2026-12-25T12:00:00+08:00');
+  const resetAt = Math.floor((now + 3 * 3600 * 1000) / 1000) * 1000;
+  const catalog = {
+    lines: [{ freeId: 'hy4.1-flash', paidId: 'hy4.1-flash-paid', displayName: 'Hy4.1 flash' }],
+    models: helpers.normalizeModelQuotaModels({ models: [
+      { id: 'hy4.1-flash', name: 'Hy4.1 flash', credits: 'x0.00' },
+      { id: 'hy4.1-flash-paid', name: 'Hy4.1 flash', credits: 'x0.03' },
+    ] }),
+  };
+  const progress = [helpers.normalizeModelQuotaRecord({ model: 'hy4.1-flash', percent: 94, reset_at: Math.round(resetAt / 1000), status: 'low' })];
+  const h = quotaSandbox({
+    now, catalog, progress,
+    creditTotals: () => ({ 'hy4.1-flash-free': { used: 0, count: 16 } }),
+    windowTokenTotals: () => ({ 'hy4.1-flash-free': { used: 6000000, count: 55 } }),
+    dayTokens: { hy41flashfree: 6200000 },
+    modelUsage: { 'hy4.1-flash-free': { used: 0, count: 16 } },
+  });
+  const row = (await h.sandbox.resolveModelQuotaForCurrentAccount()).models.find((m) => m.id === 'hy4.1-flash');
+  assert.equal(row.remainPercent, 6);
+  assert.equal(row.dayTokens, 6200000, 'hy4.1-flash-free 账单与 token 别名要算到 hy4.1-flash');
+  assert.equal(row.todayCalls, 16);
+  assert.equal(row.estimateUsedTokens, 6000000);
+  assert.ok(row.estimateQuotaTokens >= 6382978 && row.estimateQuotaTokens <= 6382980, '按 94% 已用反推总 token 额度');
+  assert.equal(row.estimatePercent, 6);
+  assert.equal(row.estimateQuota, 0);
 });
 
 test('模型倍率、目录条目与账单模型名归一', () => {
@@ -256,4 +367,34 @@ test('额度接口与面板回落接在唯一来源，不再按套餐名隔离',
   assert.match(daemonSource, /reasonCode === MODEL_QUOTA_EXHAUST_REASON[\s\S]{0,600}saveModelQuotaEstimateForLimit/);
   assert.doesNotMatch(daemonSource, /fetchModelQuotaPlanName|modelQuotaPlanCache|modelQuotaAccountToken|otherPlan !== planName/);
   assert.match(fs.readFileSync(path.join(__dirname, '..', 'inject.js'), 'utf8'), /api\('\/api\/model-quota'\)/);
+});
+
+test('额度刷新冷却对强制刷新生效，失败后不再连续请求', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'inject.js'), 'utf8').replace(/\r\n/g, '\n');
+  const start = source.indexOf('function usageModelQuotaRefresh(');
+  const end = source.indexOf('function usageOfficialContext(', start);
+  assert.ok(start > 0 && end > start, 'usageModelQuotaRefresh 必须可切片');
+  let calls = 0;
+  const sandbox = {
+    Date, Math, Object, Promise,
+    api: () => { calls += 1; return Promise.resolve({ models: [{ id: 'm1' }] }); },
+    renderUsagePopoverQuota: () => {}, renderUsageModelSelector: () => {}, renderUsageModelMenu: () => {}, applyUsageOverlayBudget: () => {},
+    conversationUsage: { popover: { hidden: false }, modelOfficial: null, modelMenu: null, state: null },
+    modelQuotaOfficial: { at: Date.now() - 1000, retryAt: Date.now() + 60000, models: [], account: null, pending: false },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(source.slice(start, end) + '\nthis.refresh = usageModelQuotaRefresh;', sandbox);
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+  sandbox.refresh(true);
+  assert.equal(calls, 0, '冷却期内 force 刷新必须被挡住');
+  sandbox.modelQuotaOfficial.retryAt = Date.now() - 1; sandbox.refresh(true);
+  assert.equal(calls, 1);
+  await tick(); await tick(); assert.equal(sandbox.modelQuotaOfficial.pending, false);
+  sandbox.api = () => { calls += 1; return Promise.reject(new Error('down')); };
+  sandbox.modelQuotaOfficial = { at: 0, retryAt: 0, models: [], account: null, pending: false };
+  sandbox.refresh(true);
+  await tick(); await tick();
+  assert.equal(calls, 2);
+  assert.ok(sandbox.modelQuotaOfficial.retryAt > Date.now()); sandbox.refresh(true);
+  assert.equal(calls, 2, '失败冷却期内 force 刷新仍应被节流');
 });

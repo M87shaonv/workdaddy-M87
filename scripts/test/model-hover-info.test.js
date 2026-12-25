@@ -114,6 +114,60 @@ test('悬浮说明按语言输出，无活动文案用时段规则兜底，别�
   assert.deepEqual(Array.from(api.usageModelInfoLines({ modelId: 'unknown', modelName: '未知' })), []);
 });
 
+test('活动文案与时段规则同时显示，链接去掉且同一句不重复', () => {
+  const { api, setModels, setLanguage } = loadHoverInfo();
+  setModels([{
+    id: 'deepseek-v4.1-flash', name: 'DeepSeek-V4.1-Flash', freeId: '', paidId: '', aliases: [],
+    descriptionZh: '已更新至 V4.1-Flash-1214最新版，支持1M上下文窗口，原生多模态',
+    descriptionEn: 'Updated to the latest V4.1-Flash-1214, featuring a 1M-token context window and native multimodal capabilities.',
+    promotions: [{ zh: '<a href="https://x.test/promo">去使用</a>12月1日–12月31日 限时免费使用', en: 'Dec 1–31: Free to use for a limited time.' }],
+  }]);
+  const zh = Array.from(api.usageModelInfoLines({ modelId: 'deepseek-v4.1-flash', modelName: 'DeepSeek-V4.1-Flash' }));
+  assert.deepEqual(zh, [
+    '已更新至 V4.1-Flash-1214最新版，支持1M上下文窗口，原生多模态',
+    '周一至周五 09:00–12:00 14:00–18:00 属高峰原价 非高峰期积分5折',
+    '12月1日–12月31日 限时免费使用',
+  ]);
+  assert.ok(zh.every((line) => !/去使用/.test(line)), '活动动作链接文字不进悬浮说明');
+  setLanguage('en');
+  assert.deepEqual(Array.from(api.usageModelInfoLines({ modelId: 'deepseek-v4.1-flash', modelName: 'DeepSeek-V4.1-Flash' })), [
+    'Updated to the latest V4.1-Flash-1214, featuring a 1M-token context window and native multimodal capabilities.',
+    'Peak hours are Mon–Fri 09:00–12:00 and 14:00–18:00 at full price; 50% off at other times',
+    'Dec 1–31: Free to use for a limited time.',
+  ]);
+  // 活动文案已经写了高峰时段规则时，时段规则不再重复追加一行。
+  setLanguage('zh');
+  setModels([{
+    id: 'deepseek-v4.1-flash', name: 'DeepSeek-V4.1-Flash', freeId: '', paidId: '', aliases: [],
+    descriptionZh: '已更新至 V4.1-Flash-1214最新版，支持1M上下文窗口，原生多模态',
+    descriptionEn: 'Updated to the latest V4.1-Flash-1214, featuring a 1M-token context window and native multimodal capabilities.',
+    promotions: [{ zh: '工作日高峰时段原价 其余时段5折', en: 'Peak hours are full price; off-peak is 50% off' }],
+  }]);
+  const deduped = Array.from(api.usageModelInfoLines({ modelId: 'deepseek-v4.1-flash', modelName: 'DeepSeek-V4.1-Flash' }));
+  assert.deepEqual(deduped, ['已更新至 V4.1-Flash-1214最新版，支持1M上下文窗口，原生多模态', '工作日高峰时段原价 其余时段5折']);
+});
+
+test('悬浮说明按行块排版并自动换行，不截断长说明', () => {
+  const css = injectSource.slice(injectSource.indexOf("'.wbs-usage-model-info{"), injectSource.indexOf("'.wbs-usage-model-info[hidden]'"));
+  assert.match(css, /max-width:min\(320px,calc\(100vw - 16px\)\)/, '浮层宽度上限要夹在视口内');
+  assert.match(css, /white-space:normal/, '长说明要按宽度自动换行');
+  assert.match(injectSource, /\.wbs-usage-model-info-line\{[^}]*overflow-wrap:break-word/, '长英文与模型名要允许断行');
+  const { api, state, setModels, menu } = loadHoverInfo();
+  setModels([{
+    id: 'deepseek-v4.1-flash', name: 'DeepSeek-V4.1-Flash', freeId: '', paidId: '', aliases: [],
+    descriptionZh: '已更新至 V4.1-Flash-1214最新版，支持1M上下文窗口，原生多模态',
+    descriptionEn: 'Updated to the latest V4.1-Flash-1214.',
+    promotions: [{ zh: '12月1日–12月31日，限时免费使用。', en: 'Dec 1–31: Free to use for a limited time.' }],
+  }]);
+  const row = createRow('deepseek-v4.1-flash', 'DeepSeek-V4.1-Flash');
+  menu.hit = row;
+  api.showUsageModelInfoTip(row);
+  assert.deepEqual(state.modelTip.children.map((child) => child.className), [
+    'wbs-usage-model-info-line', 'wbs-usage-model-info-line', 'wbs-usage-model-info-line',
+  ], '每条说明独立成行块，由行块内部按宽度换行');
+  assert.ok(state.modelTip.children.every((child) => child.getAttribute('data-wbs-i18n-skip') === '1'));
+});
+
 test('悬浮模型行显示说明浮层，未知模型与移出后隐藏', () => {
   const { api, state, setModels, mounted, menu } = loadHoverInfo();
   setModels(catalog);

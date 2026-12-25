@@ -29,8 +29,9 @@ function usageApi() {
   vm.createContext(sandbox);
   const names = ['collectConversationUsage', 'applySubagentUsage', 'usageTurnWeightedSpeed', 'conversationUsageCacheRead', 'conversationUsageCacheWrite',
     'conversationUsagePromptTokens', 'conversationUsageCacheHitPct', 'conversationUsageReportsCache', 'conversationUsageContextTokens',
-    'conversationUsageContextLimit', 'conversationUsageTime', 'conversationUsageTimeStart', 'conversationUsageOutputChars',
-    'conversationUsageThinkingTokens', 'conversationUsageRole', 'CONVERSATION_USAGE_THRESHOLDS'];
+    'conversationUsageContextLimit', 'conversationUsageTime', 'conversationUsageFinishTime', 'conversationUsageTimeStart',
+    'conversationUsageProcessingStarted', 'conversationUsageSyntheticMessage', 'conversationUsageMessageLive', 'conversationUsageInternalUser',
+    'conversationUsageOutputChars', 'conversationUsageThinkingTokens', 'conversationUsageRole', 'CONVERSATION_USAGE_THRESHOLDS'];
   vm.runInContext(injectSource.slice(start, end) + '\nthis.__usage = {' + names.join(',') + '};', sandbox, { filename: 'usage.extracted.js' });
   return sandbox.__usage;
 }
@@ -248,7 +249,7 @@ test('首输出观察只在首次产出时记录，输出时长按首输出到�
   const sandbox = {
     usageNumber, conversationUsage, conversationUsageRole: api.conversationUsageRole, conversationUsageOutputChars: api.conversationUsageOutputChars,
     conversationUsageThinkingTokens: api.conversationUsageThinkingTokens, conversationUsageTimeStart: api.conversationUsageTimeStart,
-    conversationUsageTime: api.conversationUsageTime, Date: { now: () => clock.now },
+    conversationUsageTime: api.conversationUsageTime, conversationUsageFinishTime: api.conversationUsageFinishTime, Date: { now: () => clock.now },
   };
   vm.createContext(sandbox);
   vm.runInContext(injectSource.slice(start, end) + '\nthis.__api = { noteUsageTiming, usageTimingStats, noteUsageOutputObserved };', sandbox);
@@ -270,6 +271,7 @@ test('首输出观察只在首次产出时记录，输出时长按首输出到�
   assert.equal(conversationUsage.timing.a1.outputMs, 3000);
   clock.now = base + 25000; sandbox.__api.noteUsageTiming([user, assistantMsg('a1', base + 3000, base + 20000, { outputTokens: 100 }, { content: [{ type: 'text', text: 'ab' }] })], 's1');
   assert.deepEqual([conversationUsage.timing.a1.outputMs, sandbox.__api.usageTimingStats(conversationUsage.timing.a1).tps], [10000, 10]);
+  clock.now = base + 40000; sandbox.__api.noteUsageTiming([assistantMsg('a2', base + 30000, null, { outputTokens: 50 })], 's1'); assert.deepEqual([conversationUsage.timing.a2.fieldDone, conversationUsage.timing.a2.done], [0, base + 40000]);
 });
 
 test('宿主 state 未回落时不维持 live，只有子 agent 或团队在跑才维持', () => {
@@ -285,6 +287,105 @@ test('宿主 state 未回落时不维持 live，只有子 agent 或团队在跑�
     hints({ state: 'pending', isPending: true }), hints(null), hints({}, null),
   ], [null, null, null, null]);
   for (const view of [{ state: 'working', hasActiveChildAgents: true }, { state: 'working', teamTaskStatus: 'running' }, { state: 'working', hasUnsettledTeamRuntime: true }]) assert.equal(hints(view).sessionRunning, true);
+  // 团队标记残留：侧边栏会话记录已是终态（completed/cancelled…）时不再维持 live，记录仍是运行态或查不到才按标记维持。
+  sandbox.document = {};
+  sandbox.WBS_COMPAT = { findConversationListRecords: () => [{ id: 'done', status: 'completed' }, { id: 'run', status: 'working' }, { id: 'cancel', status: 'cancelled' }] };
+  const stale = { state: 'idle', hasActiveChildAgents: true, hasUnsettledTeamRuntime: true, teamTaskStatus: 'running' };
+  const liveOf = (id) => { const h = hints(stale, { conversationId: id, getSessionViewState: () => stale }); return h ? h.sessionRunning : null; };
+  assert.deepEqual(['done', 'cancel', 'run', 'missing'].map(liveOf), [null, null, true, true]);
+});
+
+test('压缩分隔符追加在消息末尾时仍保持 live，耗时不再冻结（issue 131）', () => {
+  const api = usageApi();
+  const now = Date.now();
+  const user = userMsg('u1', now - 60000);
+  const live = streamingMsg('a1', now - 59000, { inputTokens: 168065, outputTokens: 196156, credit: 0, elapsedMs: 18500 },
+    { extra: { conversationRequestId: 'req-131', processingStartedAt: now - 60000, modelId: 'deepseek-v4.1-flash', modelName: 'DeepSeek-V4.1-Flash' } });
+  // 宿主实测形状：流式回答之后追加两条时间线压缩分隔符（complete:true、无 usage）。
+  const dividerA = compactDivider('timeline:context-compaction:cmp_a', now - 42000);
+  const dividerB = compactDivider('timeline:context-compaction:cmp_b', now - 41000);
+  const state = api.collectConversationUsage([user, live, dividerA, dividerB]);
+  assert.deepEqual([state.live.phase, state.turns.length, state.calls, state.rounds], ['streaming', 0, 0, 1]);
+  assert.deepEqual([state.liveTurn.index, state.liveTurn.lastAssistantId, state.liveTurn.streaming, state.liveTurn.userStartedAt, state.liveTurn.tokens],
+    [1, 'a1', true, now - 60000, 364221]);
+  assert.deepEqual([state.live.startedAt, state.live.tokens], [now - 60000, 364221]);
+  // 续写快照 complete:true 但请求未结束（isRequestTerminal:false）时同样不能当终态收起秒表。
+  const snapshot = Object.assign({}, live, { complete: true, isEnd: true,
+    extra: Object.assign({}, live.extra, { isRequestTerminal: false }) });
+  const continued = api.collectConversationUsage([user, snapshot, dividerA]);
+  assert.deepEqual([continued.calls, continued.turns.length, continued.live.phase, continued.liveTurn.lastAssistantId, continued.liveTurn.streaming],
+    [0, 0, 'streaming', 'a1', true]);
+  // 压缩摘要/自动续写投影出的内部 user 消息落在回答之后，也不能把 live 退化成等待态。
+  const summaryUser = userMsg('cmp_70ddfb3f', now - 40000, { content: [{ type: 'text', text: '<conversation_history_summary>摘要</conversation_history_summary>' }] });
+  const withSummary = api.collectConversationUsage([user, snapshot, summaryUser, dividerA]);
+  assert.deepEqual([withSummary.live.phase, withSummary.liveTurn.lastAssistantId, withSummary.liveTurn.userStartedAt, withSummary.rounds],
+    ['streaming', 'a1', now - 60000, 1]);
+  assert.equal(api.conversationUsageMessageLive(snapshot), true);
+  assert.equal(api.conversationUsageMessageLive(Object.assign({}, snapshot, { extra: { isRequestTerminal: true } })), false);
+  assert.equal(api.conversationUsageMessageLive(streamingMsg('a2', now - 1000)), true);
+});
+
+test('处理起点兜底与完成时间不拿创建时刻充数', () => {
+  const api = usageApi();
+  const now = Date.now();
+  // 用户消息不在当前窗口：用回答消息上的 processingStartedAt 锚定本轮起点。
+  const trimmed = api.collectConversationUsage([
+    streamingMsg('a1', now - 5000, { outputTokens: 80 }, { extra: { processingStartedAt: now - 60000, conversationRequestId: 'req-t' } }),
+  ]);
+  assert.deepEqual([trimmed.live.phase, trimmed.live.startedAt, trimmed.liveTurn.userStartedAt], ['streaming', now - 60000, now - 60000]);
+  // 终态消息没有 finishTime 时不能用 createTime 充当完成时刻（会把建消息延迟算成耗时）。
+  const noFinish = api.collectConversationUsage([
+    userMsg('u1', 1700000100000),
+    assistantMsg('a1', 1700000118700, null, { outputTokens: 100 }, { extra: { isRequestTerminal: true, processingStartedAt: 1700000100000 } }),
+  ]);
+  assert.deepEqual([noFinish.records[0].finishedAt, noFinish.records[0].durationMs, noFinish.turns[0].finishedAt, noFinish.turns[0].userStartedAt],
+    [0, 0, 0, 1700000100000]);
+  // 有真实 finishTime 时优先用处理起点计算整轮墙钟耗时。
+  const finished = api.collectConversationUsage([
+    assistantMsg('a2', 1700000150000, 1700000172000, { outputTokens: 200 }, { extra: { isRequestTerminal: true, processingStartedAt: 1700000100000 } }),
+  ]);
+  assert.deepEqual([finished.turns[0].userStartedAt, finished.turns[0].finishedAt, finished.durationMs], [1700000100000, 1700000172000, 72000]);
+});
+
+test('流式签名逐秒变化并识别 complete:true + isRequestTerminal:false', () => {
+  const api = usageApi();
+  const start = injectSource.indexOf('function usageSignature(');
+  const end = injectSource.indexOf('// 主对话消息落终态后，只有子智能体', start);
+  assert.ok(start > 0 && end > start, 'usageSignature 必须可切片');
+  const clock = { now: 1700000000000 };
+  const conversationUsage = { state: null, surfaceId: 's1' };
+  const sandbox = {
+    conversationUsage, usageOfficialContextCached: () => null, resolveContextLimit: () => 0,
+    conversationUsageRole: api.conversationUsageRole, conversationUsageMessageLive: api.conversationUsageMessageLive,
+    conversationUsageSyntheticMessage: api.conversationUsageSyntheticMessage, conversationUsageThinkingTokens: api.conversationUsageThinkingTokens,
+    conversationUsageCacheRead: api.conversationUsageCacheRead, conversationUsageCacheWrite: api.conversationUsageCacheWrite,
+    conversationUsageContextTokens: api.conversationUsageContextTokens, conversationUsageContextLimit: api.conversationUsageContextLimit,
+    conversationUsageTimeStart: api.conversationUsageTimeStart, conversationUsageTime: api.conversationUsageTime,
+    conversationUsageProcessingStarted: api.conversationUsageProcessingStarted,
+    Date: { now: () => clock.now }, Math, Number, Object, Array, String, JSON, isFinite,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(injectSource.slice(start, end) + '\nthis.__sig = usageSignature;', sandbox, { filename: 'usage-signature.extracted.js' });
+  const signature = sandbox.__sig;
+  const at = (ms) => clock.now + ms;
+  const streaming = streamingMsg('a1', at(-5000), { inputTokens: 1000, outputTokens: 50 });
+  const divider = compactDivider('timeline:context-compaction:cmp_x', at(-1000));
+  const snapshot = Object.assign({}, streaming, { complete: true, isEnd: true, extra: { isRequestTerminal: false } });
+  const terminal = Object.assign({}, streaming, { complete: true, isEnd: true, extra: { isRequestTerminal: true } });
+  for (const messages of [[userMsg('u1', at(-9000)), streaming, divider], [userMsg('u1', at(-9000)), snapshot, divider]]) {
+    const sig = signature(messages);
+    assert.match(sig, /\|live\d+/);
+    const first = sig;
+    clock.now += 1000;
+    assert.notEqual(signature(messages), first, '流式期间签名必须每秒变化');
+    clock.now -= 1000;
+  }
+  const ended = signature([userMsg('u1', at(-9000)), terminal, divider]);
+  assert.doesNotMatch(ended, /\|live\d+/);
+  clock.now += 1000;
+  assert.equal(signature([userMsg('u1', at(-9000)), terminal, divider]), ended, '终态后签名不再逐秒抖动');
+  assert.match(injectSource, /tailRole === 'assistant' && conversationUsageMessageLive\(tail\)/);
+  assert.doesNotMatch(injectSource, /tail\.complete !== true && tail\.isEnd !== true/);
 });
 
 test('浮层挂到持久层，缓存命中项移除，README 提示不与 wb-capsule 同装', () => {
