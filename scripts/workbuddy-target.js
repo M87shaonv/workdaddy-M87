@@ -300,10 +300,24 @@ function resolveOfficialInstallVersion(binary, options = {}) {
   const fsImpl = options.fs || fs;
   const text = clean(binary);
   if (!text) return '';
-  // 可执行文件本身就在 versions/<版本>/ 下时，路径段就是实际版本。
+  const fileExists = (file) => {
+    try {
+      if (typeof fsImpl.existsSync === 'function') return !!fsImpl.existsSync(file);
+    } catch (_) { return false; }
+    // 只有 readdir/readFile 的测试替身无法校验文件存在性时沿用路径段判定。
+    return true;
+  };
+  // 可执行文件本身就在 versions/<版本>/ 下时，路径段就是实际版本；但官方更新会删除
+  // 旧版本目录，记录里的旧路径仍带 versions/<旧版>，这时必须回安装根扫当前目录。
   const fromPath = resolveInstallVersionFromPath(text);
-  if (fromPath) return fromPath;
-  const versionsDir = pathApi.join(pathApi.dirname(text), 'versions');
+  if (fromPath && fileExists(text)) return fromPath;
+  let versionsDir;
+  if (fromPath) {
+    // .../versions/<版本>/<exe> 的上一级就是安装根的 versions 目录。
+    versionsDir = pathApi.dirname(pathApi.dirname(text));
+  } else {
+    versionsDir = pathApi.join(pathApi.dirname(text), 'versions');
+  }
   let entries = [];
   try { entries = fsImpl.readdirSync(versionsDir, { withFileTypes: true }); } catch (_) { return ''; }
   const seen = new Set();
@@ -347,6 +361,92 @@ function resolveOfficialInstallVersion(binary, options = {}) {
   return pickVersion(latest[latest.length - 1]);
 }
 
+// 官方自动更新/手动升级后旧 versions/<版本>/ 目录会被删除，target 里记录的实体
+// 可执行文件路径随之失效；从同一安装根重新定位当前实际安装的官方可执行文件，
+// 避免启动、取钥与认证全部指向一个已不存在的路径。
+function resolveInstalledOfficialBinary(missingBinary, profileId, options = {}) {
+  const platform = options.platform || process.platform;
+  const pathApi = platformPath(platform);
+  const fsImpl = options.fs || fs;
+  const text = clean(missingBinary);
+  if (!text) return '';
+  const exists = (file) => {
+    try { return !!(typeof fsImpl.existsSync === 'function' ? fsImpl.existsSync(file) : typeof fsImpl.statSync === 'function' && fsImpl.statSync(file)); }
+    catch (_) { return false; }
+  };
+  const dir = pathApi.dirname(text);
+  const versionsParent = pathApi.dirname(dir);
+  const installRoot = (~text.indexOf('\\') || ~text.indexOf('/')) &&
+    /^\d+(?:\.\d+){1,3}$/.test(pathApi.basename(dir)) &&
+    pathApi.basename(versionsParent).toLowerCase() === 'versions'
+    ? pathApi.dirname(versionsParent)
+    : dir;
+  if (!installRoot) return '';
+  const versionsDir = pathApi.join(installRoot, 'versions');
+  const wantedNames = [pathApi.basename(text), ...officialBinaryNames(profileId)]
+    .map((name) => clean(name))
+    .filter((name, index, list) => name && list.findIndex((item) => item.toLowerCase() === name.toLowerCase()) === index);
+  let acceptBinary = typeof options.acceptBinary === 'function' ? options.acceptBinary : null;
+  if (!acceptBinary) {
+    if (platform === 'win32') {
+      try {
+        const profiles = require('./profiles.js').PROFILES;
+        const { isForeignProductInstall } = require('./windows-process-boundary.js');
+        acceptBinary = (file) => !isForeignProductInstall(file, { profileId, profiles });
+      } catch (_) {
+        acceptBinary = () => true;
+      }
+    } else {
+      acceptBinary = () => true;
+    }
+  }
+  let entries = [];
+  try { entries = fsImpl.readdirSync(versionsDir, { withFileTypes: true }); } catch (_) {}
+  const candidates = [];
+  for (const entry of (Array.isArray(entries) ? entries : [])) {
+    const name = typeof entry === 'string' ? entry : entry && entry.name;
+    if (!name || !parseInstallVersion(name)) continue;
+    if (entry && typeof entry.isDirectory === 'function' && !entry.isDirectory()) continue;
+    const versionDir = pathApi.join(versionsDir, name);
+    let files = [];
+    try { files = fsImpl.readdirSync(versionDir); } catch (_) {}
+    const actualByLower = new Map((Array.isArray(files) ? files : []).map((file) => [String(file).toLowerCase(), String(file)]));
+    const resolvedName = wantedNames
+      .map((wanted) => actualByLower.get(wanted.toLowerCase()) || (exists(pathApi.join(versionDir, wanted)) ? wanted : ''))
+      .find(Boolean);
+    if (!resolvedName) continue;
+    const candidateBinary = pathApi.join(versionDir, resolvedName);
+    if (!exists(candidateBinary) || !acceptBinary(candidateBinary)) continue;
+    candidates.push({
+      ...describeInstallVersionDir(versionsDir, name, fsImpl, pathApi),
+      binary: candidateBinary,
+    });
+  }
+  // 运行中的版本优先，其次才是最近安装/修改的目录：失败残留的新版本目录不能把
+  // 自愈结果从用户正在使用的版本上带走。
+  const runningVersion = parseInstallVersion(options.runningVersion) ||
+    resolveInstallVersionFromPath(options.runningBinary);
+  candidates.sort((left, right) => {
+    if (runningVersion) {
+      const leftRunning = compareInstallVersions(left.version, runningVersion) === 0;
+      const rightRunning = compareInstallVersions(right.version, runningVersion) === 0;
+      if (leftRunning !== rightRunning) return leftRunning ? -1 : 1;
+    }
+    return (right.generatedAt - left.generatedAt) ||
+      (right.modifiedAt - left.modifiedAt) ||
+      compareInstallVersions(right.version, left.version);
+  });
+  for (const candidate of candidates) {
+    if (exists(candidate.binary)) return candidate.binary;
+  }
+  // 版本目录都不可用时退回安装根启动桩（若存在）。
+  for (const name of officialBinaryNames(profileId)) {
+    const candidate = pathApi.join(installRoot, name);
+    if (exists(candidate) && acceptBinary(candidate)) return candidate;
+  }
+  return '';
+}
+
 // 官方进程名同时覆盖安装根启动桩与 versions/<版本>/ 下的 Electron 实体进程，
 // 消费方直接读 target.processNames 时也不能漏掉真正持有窗口与 CDP 的 -app 进程。
 function mergeProcessNames(names) {
@@ -379,13 +479,29 @@ function refreshOfficialTargetFields(target, options = {}) {
   if (!CUSTOM_PROFILES.has(profileId)) return null;
   const binary = clean(target.binary || target.executable || target.path);
   if (!binary || !isAbsolute(binary, platform)) return null;
+  const fsImpl = options.fs || fs;
+  const binaryExists = (file) => {
+    try { return !!(typeof fsImpl.existsSync === 'function' ? fsImpl.existsSync(file) : typeof fsImpl.statSync === 'function' && fsImpl.statSync(file)); }
+    catch (_) { return false; }
+  };
   const next = { ...target };
   let changed = false;
+  let actualBinary = binary;
+  if (!binaryExists(binary)) {
+    const healedBinary = resolveInstalledOfficialBinary(binary, profileId, { ...options, platform, fs: options.fs });
+    if (healedBinary && healedBinary !== binary) {
+      actualBinary = healedBinary;
+      next.binary = healedBinary;
+      changed = true;
+    }
+  }
+  const runningBinary = options.runningBinary && (!clean(options.runningBinary) || binaryExists(options.runningBinary))
+    ? options.runningBinary : '';
   if (!options.skipVersion) {
-    const actualVersion = resolveOfficialInstallVersion(binary, {
+    const actualVersion = resolveOfficialInstallVersion(actualBinary, {
       platform,
       fs: options.fs,
-      runningBinary: options.runningBinary,
+      runningBinary,
       runningVersion: options.runningVersion,
     });
     if (actualVersion && actualVersion !== clean(target.version)) {
@@ -396,7 +512,7 @@ function refreshOfficialTargetFields(target, options = {}) {
   const existing = Array.isArray(target.processNames)
     ? target.processNames
     : (target.processName ? [target.processName] : []);
-  const expectedNames = officialTargetProcessNames(binary, profileId, platform, existing);
+  const expectedNames = officialTargetProcessNames(actualBinary, profileId, platform, existing);
   const currentKey = existing.map((name) => clean(name).toLowerCase()).join('\n');
   const expectedKey = expectedNames.map((name) => name.toLowerCase()).join('\n');
   if (expectedNames.length && currentKey !== expectedKey) {
@@ -875,6 +991,7 @@ module.exports = {
   officialProfilePaths,
   officialTargetProcessNames,
   refreshOfficialTargetFields,
+  resolveInstalledOfficialBinary,
   resolveOfficialInstallVersion,
   resolveFromConfig,
   readWorkBuddyTarget,
