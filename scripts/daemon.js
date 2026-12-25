@@ -5376,6 +5376,16 @@ async function alignCodeBuddyCliForSameAccount(uid) {
   }
 }
 
+/** 同账号无操作切号时顺带把共享个性化归属对齐到当前账号，避免外部登录导致 activeUid 漂移后阻断下次切号。 */
+function alignSharedPersonaForSameAccount(uid) {
+  if (PROFILE.kind !== 'workbuddy') return;
+  try {
+    syncSharedPersonaForSwitch({ dataRoot: PROFILE.dataRoot, backupRoot: DATA_DIR, accounts: listAccounts(DATA_DIR), sourceUid: String(uid), targetUid: String(uid) });
+  } catch (error) {
+    log(`[switch] 对齐共享个性化归属失败: ${error.message}`);
+  }
+}
+
 async function switchAccountForProfile(uid, options = {}) {
   const switchStartedAt = Date.now();
   lastAccountSwitchAt = switchStartedAt;
@@ -5494,8 +5504,16 @@ async function switchAccountForProfile(uid, options = {}) {
     if (switchingFromUid && switchingFromUid !== String(uid)) {
       try { if (typeof backupCurrent === 'function') backupCurrent(DATA_DIR, log); } catch (_) {}
     }
-    const sharing = PROFILE.kind === 'workbuddy' ? syncSharedPersonaForSwitch({ dataRoot: PROFILE.dataRoot,
-      backupRoot: DATA_DIR, accounts: listAccounts(DATA_DIR), sourceUid: String((currentAccount() || {}).uid || ''), targetUid: String(uid) }) : null;
+    let sharing = null;
+    if (PROFILE.kind === 'workbuddy') {
+      try {
+        sharing = syncSharedPersonaForSwitch({ dataRoot: PROFILE.dataRoot, backupRoot: DATA_DIR,
+          accounts: listAccounts(DATA_DIR), sourceUid: String((currentAccount() || {}).uid || ''), targetUid: String(uid) });
+      } catch (error) {
+        // 个性化同步失败不能阻断账号切换：applySharedPersona 失败时已自行回滚，这里只记录并继续切号。
+        log(`[switch] 同步个性化设置失败 已继续切换: ${error.message}`);
+      }
+    }
     // 同账号的官方 CLI / 扩展共享登录文件里若凭据比备份新（CLI 自己刷新过），先采用回备份
     // 再写入登录位：拿被轮换掉的旧 refresh token 切号，宿主一刷新就触发整链吊销。
     try { if (typeof adoptNewerPeerSessionIntoBackup === 'function') adoptNewerPeerSessionIntoBackup(uid); } catch (_) {}
@@ -29272,7 +29290,7 @@ function handleApi(req, res) {
         // 切到当前已在使用的账号是无操作：拿备份重写宿主登录位只可能把后台刚刷新
         // 或刚导入的旧快照塞回宿主，与正在使用的链抢跑换发触发吊销。
         if (sourceUid && sourceUid === uid) {
-          invalidateCurrentAccountCache();
+          invalidateCurrentAccountCache(); alignSharedPersonaForSameAccount(uid);
           if (PROFILE.kind !== 'codebuddy') {
             return json(res, 200, {
               ok: true, uid, nickname: sourceAccount.nickname || '',
