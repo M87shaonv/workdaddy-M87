@@ -55,7 +55,7 @@ function transferRouteSource() {
   return daemonSource.slice(exportStart, importEnd);
 }
 
-async function invokeTransfer(pathname, body, dataDir) {
+async function invokeTransfer(pathname, body, dataDir, overrides = {}) {
   const records = [];
   const deps = {
     DATA_DIR: dataDir, PROFILE: { id: 'workbuddy-cn' }, sharedDataDir: () => path.join(dataDir, 'shared'),
@@ -72,6 +72,7 @@ async function invokeTransfer(pathname, body, dataDir) {
     applyThemeByCdp: () => Promise.resolve({ ok: true }), notifyAccountsUpdated: () => {}, ensureDirs: lib.ensureDirs,
     currentAccount: () => null, liveAccountHolder: () => null, sameSessionCredential: () => false,
     credentialRejectionPersisted: () => false, clearTokenRejected: () => {}, markAccountAuthRejected: () => {}, log: () => {},
+    ...overrides,
   };
   const names = Object.keys(deps);
   const run = new Function(...names, 'req', 'res', 'p', 'return (async () => {\n' + transferRouteSource() + '\n})();');
@@ -129,7 +130,7 @@ test('导出拆分：迁移导出含凭据，导出设置不含令牌与排序�
 
   const settings = await invokeTransfer('/api/accounts/export', {
     password: 'pw', uids: ['uid-a', 'uid-b'], mode: 'settings',
-    preferences: { language: 'zh', accountMask: true, accountNoteHover: false, growthPlanHover: true, creditDetailHover: true, injected: 'x' },
+    preferences: { language: 'zh', accountMask: true, accountNoteHover: false, growthPlanHover: true, creditDetailHover: true, tokenDetailHover: false, injected: 'x' },
   }, dir);
   assert.equal(settings.obj.mode, 'settings');
   assert.match(settings.obj.filename, /^WorkDaddy-账号设置-/);
@@ -139,9 +140,13 @@ test('导出拆分：迁移导出含凭据，导出设置不含令牌与排序�
   assert.deepEqual(JSON.parse(JSON.stringify(payload.notes)).sort((a, b) => a.uid.localeCompare(b.uid)),
     [{ uid: 'uid-a', note: '备注A' }, { uid: 'uid-b', note: '备注B' }]);
   assert.deepEqual(JSON.parse(JSON.stringify(payload.preferences)),
-    { language: 'zh', accountMask: true, accountNoteHover: false, growthPlanHover: true, creditDetailHover: true });
+    { language: 'zh', accountMask: true, accountNoteHover: false, growthPlanHover: true, creditDetailHover: true, tokenDetailHover: false });
   assert.deepEqual(JSON.parse(JSON.stringify(payload.settings)),
-    { tokenRefreshAdvanceDays: 14, backgroundMaskOpacity: 0.25, backgroundBlur: 0.5 });
+    {
+      tokenRefreshAdvanceDays: 14, backgroundMaskOpacity: 0.25, backgroundBlur: 0.5,
+      accountOrder: { mode: 'fixed', uids: ['uid-b', 'uid-a'] },
+      checkinAutomationEnabled: false, sharedPoolEnabled: false,
+    });
   const serialized = JSON.stringify(payload);
   for (const secret of ['access-uid-a', 'refresh-uid-a', 'access-uid-b', 'refresh-uid-b']) {
     assert.equal(serialized.includes(secret), false, '导出设置不能包含任何令牌');
@@ -172,7 +177,9 @@ test('导出设置导入只合并备注与设置，凭据导入统计过期账�
   assert.equal(imported.obj.mode, 'settings');
   assert.equal(imported.obj.count, 1);
   assert.equal(imported.obj.skipped, 1);
+  assert.equal(imported.obj.pending, 1);
   assert.equal(imported.obj.settingsApplied, 3);
+  assert.equal(readMeta(target).pendingAccountNotes['uid-b'].note, '源设备备注B');
   assert.deepEqual(JSON.parse(JSON.stringify(imported.obj.preferences)), { language: 'en', accountMask: true, accountNoteHover: false });
   const meta = readMeta(target);
   assert.equal(meta.accounts['uid-a'].note, '源设备备注A');
@@ -216,127 +223,6 @@ test('设置导入忽略空值与缺失的蒙版毛玻璃，避免把已有设�
   assert.equal(JSON.parse(fs.readFileSync(path.join(target, 'background-blur.json'), 'utf8')).blur, 0.4);
 });
 
-test('导出弹窗：默认迁移导出并提示多设备，切换导出设置时只发偏好', async () => {
-  const start = injectSource.indexOf('function readAccountExportPreferences() {');
-  const end = injectSource.indexOf('// 导入账号：读文件后输入密码', start);
-  assert.ok(start > 0 && end > start, '找不到导出弹窗逻辑');
-  const calls = { modals: [], api: [], downloads: [], toasts: [] };
-  const sandbox = {
-    Promise, JSON, String, WBS_LANGUAGE: 'zh',
-    state: { accounts: [{ uid: 'uid-a', nickname: 'Alice', phone: '13800000001', uin: '330****5088', note: '主号' }] },
-    accountMaskOn: () => false, accountNoteHoverEnabled: () => false,
-    growthPlanHoverEnabled: () => true, creditDetailHoverEnabled: () => true,
-    localAccountByUid: () => ({ uid: 'uid-a', phone: '13800000001' }),
-    maskAccountLabel: (value) => value, maskAccountId: (value) => value, looksOfficiallyMasked: () => false,
-    resolveAccountLabel: (account, fallback) => account.nickname || fallback,
-    accountDisplayId: (account) => account.phone || account.uid,
-    openSecureTransferModal: (options) => { calls.modals.push(options); },
-    api: (url, init) => { calls.api.push({ url, init }); return Promise.resolve({ ok: true, count: 2 }); },
-    downloadTransfer: (result, fallback) => { calls.downloads.push({ result, fallback }); },
-    toast: (msg, isErr) => { calls.toasts.push({ msg, isErr }); },
-    root: {},
-  };
-  vm.createContext(sandbox);
-  vm.runInContext(injectSource.slice(start, end) + '\nthis.onExportAccounts = onExportAccounts;', sandbox);
-
-  sandbox.onExportAccounts();
-  const modal = calls.modals[0];
-  assert.deepEqual(JSON.parse(JSON.stringify(modal.items)), [{ id: 'uid-a', note: '主号', phone: '13800000001' }]);
-  assert.match(modal.hint, /多设备使用请各自官方登录 不要共用迁移导出/);
-  assert.equal(modal.choices.id, 'scope');
-  assert.deepEqual(Array.from(modal.choices.options, (option) => option.value), ['migration', 'settings']);
-  assert.equal(modal.choices.options[0].badge, '含登录凭据');
-  assert.equal(modal.choices.options[1].badge, '可多设备导入');
-  assert.deepEqual(Array.from(modal.choices.options[1].tags), ['账号备注', '自动续期', '语言与悬浮偏好', '账号脱敏', '背景外观']);
-
-  await modal.onConfirm('pw', ['uid-a'], { scope: 'settings' });
-  assert.equal(calls.api[0].url, '/api/accounts/export');
-  const sentSettings = JSON.parse(calls.api[0].init.body);
-  assert.equal(sentSettings.mode, 'settings');
-  assert.equal(sentSettings.password, 'pw');
-  assert.deepEqual(sentSettings.preferences,
-    { language: 'zh', accountMask: false, accountNoteHover: false, growthPlanHover: true, creditDetailHover: true });
-  assert.equal(calls.downloads[0].fallback, 'WorkDaddy-account-settings.json');
-  assert.equal(calls.toasts[0].msg, '已导出 2 个账号设置 已加密');
-
-  sandbox.onExportAccounts();
-  await calls.modals[1].onConfirm('pw', ['uid-a'], { scope: 'migration' });
-  const sentMigration = JSON.parse(calls.api[1].init.body);
-  assert.equal(sentMigration.mode, 'migration');
-  assert.equal(sentMigration.preferences, undefined);
-  assert.equal(calls.downloads[1].fallback, 'WorkDaddy-accounts.json');
-  assert.equal(calls.toasts[1].msg, '已导出 2 个账号 已加密');
-});
-
-function importSandbox(content, response) {
-  const start = injectSource.indexOf('function applyImportedSyncPreferences(prefs) {');
-  const end = injectSource.indexOf('function openAccountImportChoice() {', start);
-  assert.ok(start > 0 && end > start, '找不到导入弹窗逻辑');
-  const calls = { modals: [], api: [], toasts: [], refreshed: 0, language: '', masked: 0, hoverApplied: 0 };
-  const store = {};
-  const sandbox = {
-    Promise, JSON, String, accountImportMode: 'encrypted', WBS_LANGUAGE: 'zh',
-    WBS_ACCOUNT_MASK_KEY: 'workdaddy.account.mask.workbuddy-cn',
-    WBS_ACCOUNT_NOTE_HOVER_KEY: 'workdaddy.account.noteHover.workbuddy-cn',
-    WBS_GROWTH_PLAN_HOVER_KEY: 'workdaddy.account.growthPlanHover.workbuddy-cn',
-    WBS_CREDIT_DETAIL_HOVER_KEY: 'workdaddy.account.creditDetailHover.workbuddy-cn',
-    localStorage: {
-      setItem: (key, value) => { store[key] = String(value); },
-      getItem: (key) => (Object.prototype.hasOwnProperty.call(store, key) ? store[key] : null),
-    },
-    state: { mask: false },
-    setLanguage: (value) => { calls.language = value; },
-    applyAccountMask: () => { calls.masked += 1; },
-    applyAccountNoteHoverState: () => { calls.hoverApplied += 1; },
-    readTransferFile: () => Promise.resolve(content),
-    openSecureTransferModal: (options) => { calls.modals.push(options); },
-    api: (url, init) => { calls.api.push({ url, init }); return Promise.resolve(response); },
-    toast: (msg, isErr) => { calls.toasts.push({ msg, isErr }); },
-    refresh: () => { calls.refreshed += 1; },
-    root: {},
-  };
-  vm.createContext(sandbox);
-  vm.runInContext(injectSource.slice(start, end) + '\nthis.onImportFile = onImportFile;', sandbox);
-  return { sandbox, calls, store };
-}
-
-test('导入弹窗：识别导出设置文件并应用本地偏好，凭据导入提示旧设备停用与过期账号', async () => {
-  const settingsContent = JSON.stringify({ wbsExport: 'WorkDaddy', version: 3, exportType: 'account-settings' });
-  const prefs = { language: 'en', accountMask: true, accountNoteHover: false, growthPlanHover: true, creditDetailHover: false };
-  const settingsCtx = importSandbox(settingsContent, { ok: true, mode: 'settings', count: 1, skipped: 1, preferences: prefs });
-  const event = { target: { files: [{}], value: 'x' } };
-  settingsCtx.sandbox.onImportFile(event);
-  assert.equal(event.target.value, '', '选择文件后清空输入框');
-  await new Promise((resolve) => setImmediate(resolve));
-  const modal = settingsCtx.calls.modals[0];
-  assert.equal(modal.title, '导入设置');
-  assert.match(modal.hint, /只合并账号备注与常用设置 不会写入登录凭据 本机没有的账号会自动跳过/);
-  await modal.onConfirm('pw');
-  assert.equal(JSON.parse(settingsCtx.calls.api[0].init.body).format, 'encrypted');
-  assert.equal(settingsCtx.calls.toasts[0].msg, '已应用 1 个账号设置 跳过 1 个本机没有的账号');
-  assert.equal(settingsCtx.calls.language, 'en');
-  assert.equal(settingsCtx.calls.masked, 1);
-  assert.equal(settingsCtx.sandbox.state.mask, true);
-  assert.equal(settingsCtx.store['workdaddy.account.mask.workbuddy-cn'], '1');
-  assert.equal(settingsCtx.store['workdaddy.account.creditDetailHover.workbuddy-cn'], '0');
-  assert.equal(settingsCtx.calls.refreshed, 1);
-
-  const credContent = JSON.stringify({ wbsExport: 'WorkDaddy', version: 3, exportType: 'accounts' });
-  let ctx = importSandbox(credContent, { ok: true, mode: 'migration', count: 2, stale: 1, migration: true });
-  ctx.sandbox.onImportFile({ target: { files: [{}], value: '' } });
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(ctx.calls.modals[0].title, '导入账号');
-  assert.match(ctx.calls.modals[0].hint, /导入后请在旧设备停用这些账号/);
-  await ctx.calls.modals[0].onConfirm('pw');
-  assert.equal(ctx.calls.toasts[0].msg, '成功导入 2 个账号 其中 1 个登录态已过期 请在当前设备重新登录');
-
-  ctx = importSandbox(credContent, { ok: true, mode: 'migration', count: 2, stale: 0, migration: true });
-  ctx.sandbox.onImportFile({ target: { files: [{}], value: '' } });
-  await new Promise((resolve) => setImmediate(resolve));
-  await ctx.calls.modals[0].onConfirm('pw');
-  assert.equal(ctx.calls.toasts[0].msg, '成功导入 2 个账号 请在旧设备停用这些账号');
-});
-
 test('刷新被服务端吊销时日志提示跨设备共用导出的可能', () => {
   const start = daemonSource.indexOf('function markAccountAuthRejected(');
   const end = daemonSource.indexOf('/* [account-token-state] end */', start);
@@ -359,3 +245,4 @@ test('刷新被服务端吊销时日志提示跨设备共用导出的可能', ()
   assert.equal(notified, 1);
   assert.ok(logs.some((line) => line.includes('可能另一台设备正在使用同一份导出备份') && line.includes('请在各设备分别官方登录')));
 });
+

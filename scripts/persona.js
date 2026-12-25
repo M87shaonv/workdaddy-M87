@@ -267,16 +267,47 @@ function configurePersona(options) {
 function syncSharedPersonaForSwitch(options) {
   const settings = readPersonaSettings(options.backupRoot);
   if (settings.mode !== 'shared') return { skipped: true };
-  // The login page has no auth uid. Resume from the last shared projection so
-  // edits made before logout survive, without adopting another logged-in user.
-  const sourceUid = options.sourceUid || settings.activeUid;
-  if (scopedAccount(options.accounts, sourceUid) || scopedAccount(options.accounts, options.targetUid)) return { skipped: true };
-  if (sourceUid === options.targetUid) return { skipped: true };
-  if (settings.activeUid !== sourceUid) throw new Error('当前账号已变化 请在账号设置中重新选择共享来源');
-  if (!options.accounts.some(a => String(a.uid) === options.targetUid)) throw new Error('目标账号不存在');
-  const sourceDir = personaDir(options.dataRoot, sourceUid);
-  const files = snapshot(sourceDir);
-  return applySharedPersona({ ...options, sourceDir }, files, { ...settings, activeUid: options.targetUid });
+  const accounts = Array.isArray(options.accounts) ? options.accounts : [];
+  const targetUid = String(options.targetUid || '');
+  // 宿主当前登录账号（外部登录/假退出后重登/官方客户端切号都可能让 activeUid 漂移）。
+  const liveUid = String(options.sourceUid || '');
+  if (scopedAccount(accounts, settings.activeUid) || scopedAccount(accounts, targetUid)) return { skipped: true };
+  if (!accounts.some(a => String(a.uid) === targetUid)) return { skipped: true, reason: 'target-missing' };
+  // 同账号（或宿主当前账号无法识别时回退到上次归属）：不复制任何文件，只把归属对齐到目标账号。
+  if (liveUid === targetUid || settings.activeUid === targetUid) {
+    if (settings.activeUid === targetUid) return { skipped: true };
+    writePersonaSettings(options.backupRoot, { ...settings, activeUid: targetUid });
+    return { skipped: true, healed: true };
+  }
+  // 归属漂移时不再要求用户回账号设置重选来源：依次尝试当前宿主账号目录（保留刚在宿主的修改）、
+  // 上次共享投影归属目录、共享规范副本，选第一份可用来源继续投影。
+  const candidateUids = [];
+  if (validUid(liveUid) && liveUid !== targetUid) candidateUids.push(liveUid);
+  if (validUid(settings.activeUid) && settings.activeUid !== targetUid && !candidateUids.includes(settings.activeUid)) {
+    candidateUids.push(settings.activeUid);
+  }
+  let sourceDir = '';
+  let sourceFiles = null;
+  for (const uid of candidateUids) {
+    try {
+      const dir = personaDir(options.dataRoot, uid);
+      const files = snapshot(dir);
+      if (usableSource(files)) { sourceDir = dir; sourceFiles = files; break; }
+    } catch (_) {}
+  }
+  if (!sourceFiles) {
+    try {
+      const dir = sharedPersonaDir(options.backupRoot);
+      const files = snapshot(dir);
+      if (usableSource(files)) { sourceDir = dir; sourceFiles = files; }
+    } catch (_) {}
+  }
+  if (!sourceFiles) {
+    // 没有任何可用来源：不复制也不阻断切号，只把归属对齐到目标账号，避免下次继续漂移。
+    try { writePersonaSettings(options.backupRoot, { ...settings, activeUid: targetUid }); } catch (_) {}
+    return { skipped: true, reason: 'no-source' };
+  }
+  return applySharedPersona({ ...options, sourceDir }, sourceFiles, { ...settings, activeUid: targetUid });
 }
 function copyPersona(options) {
   if (options.confirmed !== true) throw new Error('请先确认复制个性化设置');

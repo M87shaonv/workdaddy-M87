@@ -229,6 +229,7 @@ const {
   checkinDisplayValue,
   getAccountOrder,
   setAccountOrder,
+  applyImportedAccountOrder,
   setAccountNote,
   normalizeSyncPreferences,
   applyAccountNotes,
@@ -322,6 +323,7 @@ const {
   createScheduleTicker,
   taskNeedsPanelClosed,
   stepsContainCheckin,
+  setCheckinAutomationEnabled,
   taskIsPassiveCleanup,
   isSupportedTaskSchema,
   isTaskCompatible,
@@ -356,7 +358,7 @@ const acquireAutomationInput = createRendererGate();
 let automationInputActive = false;
 
 const { previewPackage, PACKAGE_FORMAT_VERSION } = require('./automation-packages.js');
-const { exportTasks, importTasks, readTransferBody } = require('./automation-transfer.js');
+const { exportTasks, importTasks, exportDefinitions, importDefinitions, readTransferBody } = require('./automation-transfer.js');
 const { createAutomationDiscovery } = require('./automation-discovery.js');
 const { createAutomationLikesClient } = require('./automation-likes.js');
 const { createOfficialAutomationSync } = require('./official-automation-sync.js');
@@ -979,8 +981,8 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 // 1.2.81：在共享目标分支加入视频壁纸及失败重试、主题路径边界修复。
 // 1.2.85：成长计划连续登录奖励支持在面板内直接领取到对应账号。
 // 模型页额度：宿主不下发 freeQuota 时按官方 rate-limit progress 代查。
-const DAEMON_VERSION = '5.2.0.18';
-const DAEMON_BUILD_ID = 'release-5.2.0.18-official-space-groups';
+const DAEMON_VERSION = '5.2.0.19';
+const DAEMON_BUILD_ID = 'release-5.2.0.19-official-space-groups';
 // 进程启动时刻：面板重启等待用它和 pid 一起判断「服务确实换了一个进程」。
 // 只比版本号会在同版本重建包（版本号不变）时永远判不出结果。
 const DAEMON_STARTED_AT = Date.now();
@@ -5374,6 +5376,16 @@ async function alignCodeBuddyCliForSameAccount(uid) {
   }
 }
 
+/** 同账号无操作切号时顺带把共享个性化归属对齐到当前账号，避免外部登录导致 activeUid 漂移后阻断下次切号。 */
+function alignSharedPersonaForSameAccount(uid) {
+  if (PROFILE.kind !== 'workbuddy') return;
+  try {
+    syncSharedPersonaForSwitch({ dataRoot: PROFILE.dataRoot, backupRoot: DATA_DIR, accounts: listAccounts(DATA_DIR), sourceUid: String(uid), targetUid: String(uid) });
+  } catch (error) {
+    log(`[switch] 对齐共享个性化归属失败: ${error.message}`);
+  }
+}
+
 async function switchAccountForProfile(uid, options = {}) {
   const switchStartedAt = Date.now();
   lastAccountSwitchAt = switchStartedAt;
@@ -5492,8 +5504,16 @@ async function switchAccountForProfile(uid, options = {}) {
     if (switchingFromUid && switchingFromUid !== String(uid)) {
       try { if (typeof backupCurrent === 'function') backupCurrent(DATA_DIR, log); } catch (_) {}
     }
-    const sharing = PROFILE.kind === 'workbuddy' ? syncSharedPersonaForSwitch({ dataRoot: PROFILE.dataRoot,
-      backupRoot: DATA_DIR, accounts: listAccounts(DATA_DIR), sourceUid: String((currentAccount() || {}).uid || ''), targetUid: String(uid) }) : null;
+    let sharing = null;
+    if (PROFILE.kind === 'workbuddy') {
+      try {
+        sharing = syncSharedPersonaForSwitch({ dataRoot: PROFILE.dataRoot, backupRoot: DATA_DIR,
+          accounts: listAccounts(DATA_DIR), sourceUid: String((currentAccount() || {}).uid || ''), targetUid: String(uid) });
+      } catch (error) {
+        // 个性化同步失败不能阻断账号切换：applySharedPersona 失败时已自行回滚，这里只记录并继续切号。
+        log(`[switch] 同步个性化设置失败 已继续切换: ${error.message}`);
+      }
+    }
     // 同账号的官方 CLI / 扩展共享登录文件里若凭据比备份新（CLI 自己刷新过），先采用回备份
     // 再写入登录位：拿被轮换掉的旧 refresh token 切号，宿主一刷新就触发整链吊销。
     try { if (typeof adoptNewerPeerSessionIntoBackup === 'function') adoptNewerPeerSessionIntoBackup(uid); } catch (_) {}
@@ -9745,11 +9765,14 @@ function markAccountAuthRejected(uid, signature, reason, credentialKey) {
   const accounts = loadTokenRefreshState().accounts;
   const previous = accounts[String(uid)] || {};
   if (previous.authRejected === true && previous.signature === signature) return;
+  const rejectedAt = Date.now();
   accounts[String(uid)] = {
     signature,
     credentialsPersisted: false,
     authRejected: true,
-    rejectedAt: Date.now(),
+    rejectedAt,
+    lastAttemptAt: rejectedAt,
+    lastAttemptOk: false,
     rejectedReason: redactDiagnosticText(String(reason || ''), 120),
     ...(key ? { credentialKey: key } : {}),
   };
@@ -10847,18 +10870,60 @@ function releaseAccountChainLock(file) {
 }
 /* [account-live-chain] end */
 
-function rememberTokenRefreshSuccess(uid, file, auth) {
+function rememberTokenRefreshSuccess(uid, file, auth, meta) {
   const signature = accountBackupSignature(file);
   if (!signature) return;
   const lastRefreshTime = normalizeTokenTimestamp(auth && auth.lastRefreshTime) || Date.now();
-  loadTokenRefreshState().accounts[String(uid)] = {
+  const record = {
     signature,
     credentialsPersisted: true,
     lastRefreshTime,
     expiresAt: normalizeTokenTimestamp(auth && auth.expiresAt),
     refreshExpiresAt: normalizeTokenTimestamp(auth && auth.refreshExpiresAt),
   };
+  // 只有真正发起换发并成功的路径才写「上次检查」；无感登录、接回宿主登录态与宿主换发合并
+  // 只更新凭据并清掉旧失败记录，避免把登录时间当成续期检查结果。
+  if (meta && meta.refreshAttempt === true) {
+    record.lastAttemptAt = Date.now();
+    record.lastAttemptOk = true;
+  }
+  loadTokenRefreshState().accounts[String(uid)] = record;
   saveTokenRefreshState();
+}
+
+/** 记录一次失败的续期检查（非服务端吊销）。只存结论与脱敏后的短错误，不含任何令牌内容。
+ *  同一签名保留原有凭据字段；签名变化说明凭据已被替换，重置为最小记录，避免把旧凭据的
+ *  expiresAt / lastRefreshTime 当作新凭据的有效期展示。 */
+function recordAccountTokenRefreshFailure(uid, signature, error) {
+  if (!signature) return;
+  const key = String(uid || '');
+  if (!key) return;
+  const accounts = loadTokenRefreshState().accounts;
+  const previous = accounts[key];
+  const same = !!(previous && previous.signature === signature);
+  const base = same ? previous : {};
+  accounts[key] = Object.assign({}, base, {
+    signature,
+    credentialsPersisted: same && previous.credentialsPersisted === true,
+    lastAttemptAt: Date.now(),
+    lastAttemptOk: false,
+    lastAttemptError: redactDiagnosticText(String(error || ''), 120),
+  });
+  saveTokenRefreshState();
+  // 失败结果要立刻反映到账号卡片；这里只触发面板重读快照，不会再次发起续期。
+  try { if (typeof notifyAccountsUpdated === 'function') notifyAccountsUpdated(); } catch (_) {}
+}
+
+/** 最近一次真实续期检查的结果；服务端吊销以 authRejectedAt 为准，跳过类路径不记录。 */
+function tokenRefreshAttemptFor(uid, signature, rejected) {
+  if (rejected && rejected.rejectedAt) return { at: rejected.rejectedAt, ok: false };
+  try {
+    const record = loadTokenRefreshState().accounts[String(uid || '')];
+    if (!record || record.signature !== signature) return null;
+    const at = normalizeTokenTimestamp(record.lastAttemptAt);
+    if (!at) return null;
+    return { at, ok: record.lastAttemptOk === true };
+  } catch (_) { return null; }
 }
 
 /**
@@ -10907,12 +10972,14 @@ function listAccountsWithRuntimeTokenCache() {
     const auth = cached && cached.signature === signature && cached.root && cached.root.auth
       ? cached.root.auth
       : persisted;
-    if (!auth) return rejectedFields ? Object.assign({}, account, rejectedFields) : account;
+    const attempt = tokenRefreshAttemptFor(account.uid, signature, rejected);
+    const attemptFields = attempt ? { tokenRefreshAttempt: attempt } : null;
+    if (!auth) return Object.assign({}, account, rejectedFields, attemptFields);
     return Object.assign({}, account, {
       tokenExpiresAt: auth.expiresAt || null,
       refreshExpiresAt: auth.refreshExpiresAt || null,
       lastRefreshTime: auth.lastRefreshTime || null,
-    }, rejectedFields);
+    }, rejectedFields, attemptFields);
   });
 }
 
@@ -11013,7 +11080,7 @@ function persistRefreshedAccount(uid, file, root, stored, sourceSignature, sourc
     return { root: targetRoot, refreshed: true, persisted: false, error: 'write-account-failed' };
   }
   backupAuthRuntimeCache.delete(uid);
-  rememberTokenRefreshSuccess(uid, file, (targetRoot && targetRoot.auth) || root.auth);
+  rememberTokenRefreshSuccess(uid, file, (targetRoot && targetRoot.auth) || root.auth, { refreshAttempt: true });
   if (raced) log(`[token-refresh] 账号 ${uid} 备份在换发期间被改写 已把新凭据合并写回`);
   return { root: targetRoot, refreshed: true, persisted: true };
 }
@@ -11206,6 +11273,8 @@ async function performAccountTokenRefresh(uid, options) {
       log(`[token-refresh] 账号 ${uid} 刷新失败: ${redactDiagnosticText(result.error, 300)}`);
       if (isAuthRejectedError(result.error)) {
         markAccountAuthRejected(uid, sourceSignature, result.error, typeof accountCredentialKeyFromAuth === 'function' ? accountCredentialKeyFromAuth(auth) : '');
+      } else {
+        recordAccountTokenRefreshFailure(uid, sourceSignature, result.error);
       }
       return { root, refreshed: false, error: result.error };
     }
@@ -11243,6 +11312,7 @@ async function refreshAllAccountTokensOnPanelOpen() {
   const task = (async () => {
     const accounts = listAccounts(DATA_DIR);
     const results = new Array(accounts.length);
+    const failedErrors = [];
     let next = 0;
     const worker = async () => {
       while (next < accounts.length) {
@@ -11251,13 +11321,21 @@ async function refreshAllAccountTokensOnPanelOpen() {
         try {
           const result = await refreshAccountBackupToken(uid, { dailyKeepalive: true });
           const rejected = result.rejected === true;
+          const errorText = typeof result.error === 'string' ? result.error.trim() : '';
+          if (errorText && !rejected && failedErrors.length < 3 && !failedErrors.includes(errorText)) {
+            failedErrors.push(typeof redactDiagnosticText === 'function' ? redactDiagnosticText(errorText, 120) : errorText.slice(0, 120));
+          }
           results[index] = {
             refreshed: result.refreshed === true,
             skipped: result.skipped === true || rejected,
             rejected,
             failed: !!result.error && !rejected,
           };
-        } catch (_) {
+        } catch (error) {
+          const errorText = String(error && error.message || error || '').trim();
+          if (errorText && failedErrors.length < 3 && !failedErrors.includes(errorText)) {
+            failedErrors.push(typeof redactDiagnosticText === 'function' ? redactDiagnosticText(errorText, 120) : errorText.slice(0, 120));
+          }
           results[index] = { refreshed: false, skipped: false, rejected: false, failed: true };
         }
       }
@@ -11270,6 +11348,7 @@ async function refreshAllAccountTokensOnPanelOpen() {
       skipped: results.filter((item) => item && item.skipped).length,
       rejected: results.filter((item) => item && item.rejected).length,
       failed: results.filter((item) => item && item.failed).length,
+      errors: failedErrors,
     };
   })();
   const wrapped = task.finally(() => {
@@ -11285,6 +11364,7 @@ async function refreshAllAccountTokensOnPanelOpen() {
  * 失败按 30 分钟→6 小时退避重试；已被服务端吊销（rejected）的账号只计入 skipped，
  * 绝不再重试——重放死 refresh token 会触发账号级复用检测，连坐吊销其它产品正在用的会话。
  */
+const ACCOUNT_TOKEN_KEEPALIVE_INTERVAL_MS = 6 * 3600 * 1000;
 let accountTokenKeepaliveState = { lastRunAt: 0, lastResult: null, failures: 0, nextRunAt: 0 };
 let accountTokenKeepaliveRetryTimer = null;
 function scheduleAccountTokenKeepaliveRetry(failures) {
@@ -11306,7 +11386,8 @@ async function runAccountTokenKeepalive(reason) {
       lastRunAt: Date.now(),
       lastResult: { ...result, reason },
       failures: failures > 0 ? accountTokenKeepaliveState.failures + 1 : 0,
-      nextRunAt: 0,
+      // 成功后展示下一次例行检查时间；有失败时下面会被退避重试时间覆盖。
+      nextRunAt: Date.now() + ACCOUNT_TOKEN_KEEPALIVE_INTERVAL_MS,
     };
     log(`[token-refresh] 每日保活(${reason}): total=${result.total} refreshed=${result.refreshed} skipped=${result.skipped} rejected=${Number(result.rejected) || 0} failed=${result.failed}`);
     if (failures > 0) scheduleAccountTokenKeepaliveRetry(accountTokenKeepaliveState.failures);
@@ -25319,6 +25400,7 @@ function handleApi(req, res) {
 
   if (req.method === 'GET' && p === '/api/accounts') {
     const accounts = listAccountsWithRuntimeTokenCache();
+    const tokenRefresh = readTokenRefreshSettings(sharedDataDir());
     const checkinAutomationEnabled = readCurrentAutomations().some(task => task.enabled && stepsContainCheckin(task.steps));
     const sharedPoolEnabled = !!(PROFILE.capabilities && PROFILE.capabilities.sharedPool) && readSharedSessionPool(DATA_DIR).enabled;
     const cache = loadCheckinCache();
@@ -25362,11 +25444,11 @@ function handleApi(req, res) {
             const withUsage = withLimits.map((account) => summaries[account.uid]
               ? Object.assign({}, account, { todayUsage: summaries[account.uid] })
               : account);
-            return json(res, 200, { ok: true, checkinAutomationEnabled, sharedPoolEnabled, current: currentAccount(), primaryUid: primaryAccountStore.get(), accountOrder: getAccountOrder(DATA_DIR), accounts: withUsage, tokenKeepalive: accountTokenKeepaliveState });
+            return json(res, 200, { ok: true, checkinAutomationEnabled, sharedPoolEnabled, current: currentAccount(), primaryUid: primaryAccountStore.get(), accountOrder: getAccountOrder(DATA_DIR), accounts: withUsage, tokenRefresh, tokenKeepalive: accountTokenKeepaliveState });
           })
           .catch((error) => {
             log('[credits-usage] 读取本地今日用量失败: ' + error.message);
-            return json(res, 200, { ok: true, checkinAutomationEnabled, sharedPoolEnabled, current: currentAccount(), primaryUid: primaryAccountStore.get(), accountOrder: getAccountOrder(DATA_DIR), accounts: withLimits, tokenKeepalive: accountTokenKeepaliveState });
+            return json(res, 200, { ok: true, checkinAutomationEnabled, sharedPoolEnabled, current: currentAccount(), primaryUid: primaryAccountStore.get(), accountOrder: getAccountOrder(DATA_DIR), accounts: withLimits, tokenRefresh, tokenKeepalive: accountTokenKeepaliveState });
           });
         });
       });
@@ -25704,21 +25786,79 @@ function handleApi(req, res) {
           };
           let tokenRefreshAdvanceDays = 7;
           try { tokenRefreshAdvanceDays = readTokenRefreshSettings(sharedDataDir()).advanceDays; } catch (_) {}
+          const accountOrder = {
+            mode: getAccountOrder(DATA_DIR).mode,
+            uids: accounts.slice().sort((left, right) => {
+              const a = Number(left.sort) > 0 ? Number(left.sort) : Number.MAX_SAFE_INTEGER;
+              const b = Number(right.sort) > 0 ? Number(right.sort) : Number.MAX_SAFE_INTEGER;
+              return a === b ? 0 : a - b;
+            }).map((account) => String(account.uid)),
+          };
+          let primaryUid = '';
+          try { if (typeof primaryAccountStore !== 'undefined' && primaryAccountStore) primaryUid = primaryAccountStore.get(); } catch (_) {}
+          let checkinAutomationEnabled = false;
+          try {
+            if (typeof readCurrentAutomations === 'function' && typeof stepsContainCheckin === 'function') {
+              // 与导入对称：只认程序安装的内置签到任务，用户自建签到任务不算进这个开关。
+              const markers = typeof readBuiltinAutomationMarkers === 'function' ? readBuiltinAutomationMarkers() : {};
+              const managed = new Set(Object.keys(markers || {}).filter((id) => {
+                const marker = markers[id];
+                return marker === true || !!(marker && marker.managed === true);
+              }));
+              checkinAutomationEnabled = readCurrentAutomations().some((task) => task && task.enabled && managed.has(String(task.id || '')) && stepsContainCheckin(task.steps));
+            }
+          } catch (_) {}
+          let sharedPoolEnabled = false;
+          try {
+            if (PROFILE.capabilities && PROFILE.capabilities.sharedPool && typeof readSharedSessionPool === 'function') {
+              sharedPoolEnabled = readSharedSessionPool(DATA_DIR).enabled === true;
+            }
+          } catch (_) {}
+          let themeId = '';
+          try {
+            const themeFile = path.join(DATA_DIR, 'current-theme.json');
+            if (fs.existsSync(themeFile)) {
+              const saved = JSON.parse(fs.readFileSync(themeFile, 'utf8')).id;
+              if (typeof saved === 'string' && (saved === 'default' || saved === 'system' || (typeof getTheme === 'function' && getTheme(saved)))) themeId = saved;
+            }
+          } catch (_) {}
+          const settings = {
+            tokenRefreshAdvanceDays,
+            backgroundMaskOpacity: readNumberSetting('mask.json', 'opacity', 0.1),
+            backgroundBlur: readNumberSetting('background-blur.json', 'blur', 0),
+            accountOrder,
+            checkinAutomationEnabled,
+            sharedPoolEnabled,
+          };
+          if (primaryUid) settings.primaryUid = primaryUid;
+          if (themeId) settings.themeId = themeId;
+          // 导出设置可选附带自建自动化任务：沿用任务定义格式，去掉运行时字段与内置任务，不含账号凭据。
+          const includeAutomations = !!(body && body.includeAutomations === true);
+          let automationDefinitions = [];
+          if (includeAutomations && typeof exportDefinitions === 'function') {
+            try {
+              const allTasks = typeof readAutomations === 'function' ? readAutomations(DATA_DIR)
+                : (typeof readCurrentAutomations === 'function' ? readCurrentAutomations() : []);
+              const markers = typeof readBuiltinAutomationMarkers === 'function' ? readBuiltinAutomationMarkers() : {};
+              const builtinIds = new Set(Object.keys(markers || {}).filter((id) => {
+                const marker = markers[id];
+                return marker === true || !!(marker && marker.managed === true);
+              }));
+              automationDefinitions = exportDefinitions(allTasks, { excludeIds: builtinIds }).tasks;
+            } catch (_) { automationDefinitions = []; }
+          }
           const payload = {
             exportType: 'WorkDaddy-account-settings',
             version: 1,
             notes,
             preferences: normalizeSyncPreferences(body && body.preferences),
-            settings: {
-              tokenRefreshAdvanceDays,
-              backgroundMaskOpacity: readNumberSetting('mask.json', 'opacity', 0.1),
-              backgroundBlur: readNumberSetting('background-blur.json', 'blur', 0),
-            },
+            settings,
           };
+          if (includeAutomations) payload.automations = automationDefinitions;
           const envelope = createEncryptedExport('account-settings', payload, password);
           const filename = 'WorkDaddy-账号设置-' + new Date().toISOString().slice(0, 10) + '.json';
-          log(`[export] 导出 ${notes.length} 个账号设置 -> ${filename}`);
-          return json(res, 200, { ok: true, filename, content: envelope, count: notes.length, mode: 'settings' });
+          log(`[export] 导出 ${notes.length} 个账号设置${includeAutomations ? ` 含 ${automationDefinitions.length} 个自动化任务` : ''} -> ${filename}`);
+          return json(res, 200, { ok: true, filename, content: envelope, count: notes.length, mode: 'settings', automations: automationDefinitions.length });
         }
         const items = [];
         for (const a of accounts) {
@@ -25747,9 +25887,14 @@ function handleApi(req, res) {
   if (req.method === 'POST' && p === '/api/accounts/import') {
     return readBody(req).then(async (body) => {
       let releaseAccountSwitch = null;
+      const ensureAccountSwitchLock = async () => {
+        if (!releaseAccountSwitch && typeof assertAccountSwitchIdle === 'function') releaseAccountSwitch = await assertAccountSwitchIdle();
+      };
       try {
-        // 导入会改账号备份凭据：与切号互斥，并等待每条账号在途刷新落盘，避免并发写回旧链。
-        if (typeof assertAccountSwitchIdle === 'function') releaseAccountSwitch = await assertAccountSwitchIdle();
+        // 只有「设置导出」的预览是只读不落盘的；正式导入与其它类型文件（迁移导出、明文 JSON）
+        // 会改账号备份凭据，必须与切号互斥并等待在途刷新落盘，不能靠 preview 标志绕过。
+        const previewOnly = !!(body && typeof body === 'object' && body.preview === true);
+        if (!previewOnly) await ensureAccountSwitchLock();
         let text = '';
         if (typeof body === 'string') text = body;
         else if (body && typeof body.content === 'string') text = body.content;
@@ -25808,6 +25953,7 @@ function handleApi(req, res) {
           return '';
         };
         if (plainJson) {
+          if (previewOnly) await ensureAccountSwitchLock();
           const candidates = Array.isArray(envelope) ? envelope : (Array.isArray(envelope.accounts) ? envelope.accounts : [envelope]);
           if (!candidates.length) throw new Error('JSON 中没有账号数据');
           ensureDirs(DATA_DIR);
@@ -25884,55 +26030,246 @@ function handleApi(req, res) {
         if (payload && payload.exportType === 'WorkDaddy-account-settings') {
           const notes = Array.isArray(payload.notes) ? payload.notes : [];
           if (!notes.length) throw new Error('导入文件中没有账号与设置');
-          const result = applyAccountNotes(DATA_DIR, notes);
-          if (!result.applied.length && !result.skipped) throw new Error('导入文件中没有有效的账号与设置');
           const incoming = payload.settings && typeof payload.settings === 'object' ? payload.settings : {};
-          let settingsApplied = 0;
+          const incomingAutomations = Array.isArray(payload.automations) ? payload.automations : [];
+          const clampUnit = (value) => Math.min(1, Math.max(0, value));
           const advanceDays = Number(incoming.tokenRefreshAdvanceDays);
-          if ([3, 7, 14].includes(advanceDays)) {
-            try { setTokenRefreshSettings(sharedDataDir(), { advanceDays }); settingsApplied += 1; } catch (_) {}
-          }
-          const maskRaw = incoming.backgroundMaskOpacity;
-          if (maskRaw !== null && maskRaw !== undefined && maskRaw !== '') {
-            const maskOpacity = Number(maskRaw);
-            if (Number.isFinite(maskOpacity)) {
-              try {
-                replaceFileWithRetry(path.join(DATA_DIR, 'mask.json'), JSON.stringify({ opacity: Math.min(1, Math.max(0, maskOpacity)) }, null, 2), 0o600);
-                settingsApplied += 1;
-              } catch (_) {}
+          const advanceDaysValid = [3, 7, 14].includes(advanceDays);
+          const maskOpacity = Number(incoming.backgroundMaskOpacity);
+          const maskValid = incoming.backgroundMaskOpacity !== null && incoming.backgroundMaskOpacity !== undefined
+            && incoming.backgroundMaskOpacity !== '' && Number.isFinite(maskOpacity);
+          const blurStrength = Number(incoming.backgroundBlur);
+          const blurValid = incoming.backgroundBlur !== null && incoming.backgroundBlur !== undefined
+            && incoming.backgroundBlur !== '' && Number.isFinite(blurStrength);
+          const orderInput = incoming.accountOrder;
+          const orderValid = !!(orderInput && typeof orderInput === 'object'
+            && ['expiry', 'fixed'].includes(orderInput.mode) && Array.isArray(orderInput.uids));
+          const incomingPrimary = typeof incoming.primaryUid === 'string' ? incoming.primaryUid.trim() : '';
+          const primaryValid = !!incomingPrimary && /^[A-Za-z0-9_-]{1,128}$/.test(incomingPrimary)
+            && typeof primaryAccountStore !== 'undefined' && primaryAccountStore && typeof primaryAccountStore.set === 'function';
+          const checkinValid = typeof incoming.checkinAutomationEnabled === 'boolean' && typeof setCheckinAutomationEnabled === 'function';
+          const sharedPoolValid = typeof incoming.sharedPoolEnabled === 'boolean'
+            && PROFILE.capabilities && PROFILE.capabilities.sharedPool
+            && typeof readSharedSessionPool === 'function' && typeof writeSharedSessionPool === 'function';
+          const incomingTheme = typeof incoming.themeId === 'string' ? incoming.themeId.trim() : '';
+          const themeValid = !!incomingTheme && /^[A-Za-z0-9_-]{1,64}$/.test(incomingTheme)
+            && (incomingTheme === 'default' || incomingTheme === 'system' || (typeof getTheme === 'function' && !!getTheme(incomingTheme)));
+          // 预览：只解密并计算差异，不写备注、设置或任务；确认后前端再发正式导入。
+          if (body && typeof body === 'object' && body.preview === true) {
+            const preview = applyAccountNotes(DATA_DIR, notes, { dryRun: true });
+            if (!preview.applied.length && !preview.skipped) throw new Error('导入文件中没有有效的账号与设置');
+            const countAction = (action) => preview.details.filter((item) => item.action === action).length;
+            const settingsPlan = [];
+            if (advanceDaysValid) settingsPlan.push({ key: 'tokenRefreshAdvanceDays', value: advanceDays });
+            if (maskValid) settingsPlan.push({ key: 'backgroundMaskOpacity', value: clampUnit(maskOpacity) });
+            if (blurValid) settingsPlan.push({ key: 'backgroundBlur', value: clampUnit(blurStrength) });
+            if (orderValid) settingsPlan.push({ key: 'accountOrder', value: { mode: orderInput.mode, count: orderInput.uids.length } });
+            if (primaryValid) settingsPlan.push({ key: 'primaryUid', value: incomingPrimary, pending: !fs.existsSync(backupPath(DATA_DIR, incomingPrimary)) });
+            if (checkinValid) settingsPlan.push({ key: 'checkinAutomationEnabled', value: incoming.checkinAutomationEnabled });
+            if (sharedPoolValid) {
+              let poolEnabled = false;
+              try { poolEnabled = readSharedSessionPool(DATA_DIR).enabled === true; } catch (_) {}
+              settingsPlan.push({ key: 'sharedPoolEnabled', value: incoming.sharedPoolEnabled, manual: incoming.sharedPoolEnabled === true && !poolEnabled });
             }
+            if (themeValid) settingsPlan.push({ key: 'themeId', value: incomingTheme });
+            if (incomingAutomations.length) settingsPlan.push({ key: 'automations', value: { count: Math.min(incomingAutomations.length, 200) } });
+            return json(res, 200, {
+              ok: true,
+              mode: 'settings',
+              preview: true,
+              notes: {
+                total: notes.length,
+                applied: preview.applied.length,
+                create: countAction('create'),
+                overwrite: countAction('overwrite'),
+                unchanged: countAction('unchanged'),
+                pending: preview.pending,
+                skipped: preview.skipped,
+                conflicts: countAction('overwrite'),
+                details: preview.details,
+              },
+              settingsPlan,
+              preferences: normalizeSyncPreferences(payload.preferences),
+            });
           }
-          const blurRaw = incoming.backgroundBlur;
-          if (blurRaw !== null && blurRaw !== undefined && blurRaw !== '') {
-            const blurStrength = Number(blurRaw);
-            if (Number.isFinite(blurStrength)) {
-              try {
-                replaceFileWithRetry(path.join(DATA_DIR, 'background-blur.json'), JSON.stringify({ blur: Math.min(1, Math.max(0, blurStrength)) }, null, 2), 0o600);
+          const keepLocal = !!(body && typeof body === 'object' && body.notePolicy === 'keep-local');
+          const result = applyAccountNotes(DATA_DIR, notes, { keepLocal });
+          if (!result.applied.length && !result.skipped && !result.kept.length) throw new Error('导入文件中没有有效的账号与设置');
+          let settingsApplied = 0;
+          const settingResults = [];
+          const recordSetting = (key, ok, error, extra) => {
+            if (ok) { settingResults.push(Object.assign({ key, ok: true }, extra || {})); return; }
+            const message = String(error && error.message || error || '未知原因').slice(0, 160);
+            settingResults.push({ key, ok: false, error: message });
+            log(`[import] 设置写入失败 ${key}: ${message}`);
+          };
+          if (advanceDaysValid) {
+            try { setTokenRefreshSettings(sharedDataDir(), { advanceDays }); settingsApplied += 1; recordSetting('tokenRefreshAdvanceDays', true); }
+            catch (error) { recordSetting('tokenRefreshAdvanceDays', false, error); }
+          }
+          if (maskValid) {
+            try {
+              replaceFileWithRetry(path.join(DATA_DIR, 'mask.json'), JSON.stringify({ opacity: clampUnit(maskOpacity) }, null, 2), 0o600);
+              settingsApplied += 1;
+              recordSetting('backgroundMaskOpacity', true);
+            } catch (error) { recordSetting('backgroundMaskOpacity', false, error); }
+          }
+          if (blurValid) {
+            try {
+              replaceFileWithRetry(path.join(DATA_DIR, 'background-blur.json'), JSON.stringify({ blur: clampUnit(blurStrength) }, null, 2), 0o600);
+              settingsApplied += 1;
+              recordSetting('backgroundBlur', true);
+            } catch (error) { recordSetting('backgroundBlur', false, error); }
+          }
+          let accountOrderApplied = false;
+          let accountOrderPending = 0;
+          if (orderValid && typeof applyImportedAccountOrder === 'function') {
+            try {
+              const orderResult = applyImportedAccountOrder(DATA_DIR, orderInput);
+              if (orderResult && orderResult.applied) {
+                accountOrderApplied = true;
+                accountOrderPending = Number(orderResult.pending) || 0;
                 settingsApplied += 1;
-              } catch (_) {}
-            }
+                recordSetting('accountOrder', true);
+              } else {
+                recordSetting('accountOrder', false, '账号排序格式无效');
+              }
+            } catch (error) { recordSetting('accountOrder', false, error); }
+          }
+          let primaryApplied = false;
+          let primaryPending = false;
+          if (primaryValid) {
+            try {
+              if (fs.existsSync(backupPath(DATA_DIR, incomingPrimary))) {
+                primaryAccountStore.set(incomingPrimary);
+                primaryApplied = true;
+              } else {
+                primaryAccountStore.set(incomingPrimary, { allowPending: true });
+                primaryPending = true;
+              }
+              settingsApplied += 1;
+              recordSetting('primaryUid', true);
+            } catch (error) { recordSetting('primaryUid', false, error); }
+          }
+          let checkinApplied = false;
+          if (checkinValid) {
+            try {
+              const checkinResult = setCheckinAutomationEnabled(DATA_DIR, incoming.checkinAutomationEnabled);
+              if (checkinResult && checkinResult.applied) {
+                checkinApplied = true;
+                settingsApplied += 1;
+                recordSetting('checkinAutomationEnabled', true);
+                if (typeof invalidateAutomationsCache === 'function') invalidateAutomationsCache();
+                if (typeof wakeAutomationScheduler === 'function') wakeAutomationScheduler();
+              } else if (checkinResult && checkinResult.skipped) {
+                // 本机没有内置签到任务（不支持签到的产品 / 未安装内置任务）：按已跳过处理，不算失败。
+                recordSetting('checkinAutomationEnabled', true, null, { skipped: true });
+              } else {
+                recordSetting('checkinAutomationEnabled', false, (checkinResult && checkinResult.reason) || '没有可切换的签到任务');
+              }
+            } catch (error) { recordSetting('checkinAutomationEnabled', false, error); }
+          }
+          let sharedPoolDisabled = false;
+          let sharedPoolNeedsManual = false;
+          if (sharedPoolValid) {
+            try {
+              const pool = readSharedSessionPool(DATA_DIR);
+              if (incoming.sharedPoolEnabled === false && pool.enabled) {
+                // 关闭只改开关不动会话数据；与正常关闭接口共用同一把并发锁，避免与在途开启/去重/恢复抢写。
+                const releasePoolOperation = typeof acquireSharedPoolOperation === 'function' ? acquireSharedPoolOperation('disable') : null;
+                try {
+                  writeSharedSessionPool(DATA_DIR, { enabled: false, disabledAt: Date.now() });
+                } finally {
+                  if (releasePoolOperation) releasePoolOperation();
+                }
+                sharedPoolDisabled = true;
+                settingsApplied += 1;
+                recordSetting('sharedPoolEnabled', true);
+                log('[shared-pool] 设置导入已关闭共享会话池 会话数据未改动');
+              } else if (incoming.sharedPoolEnabled === true && !pool.enabled) {
+                sharedPoolNeedsManual = true;
+              } else {
+                recordSetting('sharedPoolEnabled', true);
+              }
+            } catch (error) { recordSetting('sharedPoolEnabled', false, error); }
+          }
+          let themeApplied = false;
+          if (themeValid) {
+            try {
+              replaceFileWithRetry(path.join(DATA_DIR, 'current-theme.json'), JSON.stringify({ id: incomingTheme, at: new Date().toISOString() }, null, 2), 0o600);
+              themeApplied = true;
+              settingsApplied += 1;
+              recordSetting('themeId', true);
+              if (typeof applyThemeByCdp === 'function') Promise.resolve(applyThemeByCdp(incomingTheme)).catch(() => {});
+            } catch (error) { recordSetting('themeId', false, error); }
+          }
+          let automationsImported = 0;
+          let automationsSkipped = 0;
+          let automationsInvalid = 0;
+          let automationsLimit = 0;
+          if (incomingAutomations.length && typeof importDefinitions === 'function') {
+            try {
+              const markers = typeof readBuiltinAutomationMarkers === 'function' ? readBuiltinAutomationMarkers() : {};
+              const builtinIds = new Set(Object.keys(markers || {}).filter((id) => {
+                const marker = markers[id];
+                return marker === true || !!(marker && marker.managed === true);
+              }));
+              const merged = importDefinitions(DATA_DIR, incomingAutomations, { profileId: PROFILE.id, excludeIds: builtinIds });
+              automationsImported = merged.imported;
+              automationsSkipped = merged.skippedExisting;
+              automationsInvalid = merged.skippedInvalid;
+              automationsLimit = merged.skippedLimit;
+              recordSetting('automations', true);
+              if (automationsImported > 0) {
+                if (typeof invalidateAutomationsCache === 'function') invalidateAutomationsCache();
+                if (typeof wakeAutomationScheduler === 'function') wakeAutomationScheduler();
+              }
+            } catch (error) { recordSetting('automations', false, error); }
           }
           // 让蒙版与毛玻璃在当前主题下尽快生效；主题重应用失败不阻塞导入结果。
-          try {
-            const themeFile = path.join(DATA_DIR, 'current-theme.json');
-            const cur = fs.existsSync(themeFile) ? JSON.parse(fs.readFileSync(themeFile, 'utf8')).id : '';
-            if (cur && cur !== 'default' && typeof applyThemeByCdp === 'function') {
-              Promise.resolve(applyThemeByCdp(cur)).catch(() => {});
-            }
-          } catch (_) {}
+          if (!themeApplied) {
+            try {
+              const themeFile = path.join(DATA_DIR, 'current-theme.json');
+              const cur = fs.existsSync(themeFile) ? JSON.parse(fs.readFileSync(themeFile, 'utf8')).id : '';
+              if (cur && cur !== 'default' && typeof applyThemeByCdp === 'function') {
+                Promise.resolve(applyThemeByCdp(cur)).catch(() => {});
+              }
+            } catch (_) {}
+          }
           invalidateCurrentAccountCache();
           try { if (typeof notifyAccountsUpdated === 'function') notifyAccountsUpdated(); } catch (_) {}
-          log(`[import] 应用 ${result.applied.length} 个账号备注与 ${settingsApplied} 项设置 跳过 ${result.skipped} 个本机没有的账号`);
+          const pendingNotes = Number(result.pending) || 0;
+          const keptNotes = Array.isArray(result.kept) ? result.kept.length : 0;
+          const settingFailures = settingResults.filter((item) => item.ok === false);
+          log(`[import] 应用 ${result.applied.length} 个账号备注 保留本机 ${keptNotes} 个 与 ${settingsApplied} 项设置 失败 ${settingFailures.length} 项 跳过 ${result.skipped} 个本机没有的账号 待匹配 ${pendingNotes} 个 导入任务 ${automationsImported} 个`);
           return json(res, 200, {
             ok: true,
             mode: 'settings',
             imported: result.applied,
             count: result.applied.length,
             skipped: result.skipped,
+            pending: pendingNotes,
+            kept: keptNotes,
             settingsApplied,
+            settingResults,
+            settingFailures,
+            accountOrderApplied,
+            accountOrderPending,
+            primaryApplied,
+            primaryPending,
+            checkinApplied,
+            sharedPoolDisabled,
+            sharedPoolNeedsManual,
+            themeApplied,
+            automationsImported,
+            automationsSkipped,
+            automationsInvalid,
+            automationsLimit,
             preferences: normalizeSyncPreferences(payload.preferences),
           });
         }
+        // 非设置导出不支持预览：即使带了 preview 标志也要先拿切号互斥再写入凭据。
+        if (previewOnly) await ensureAccountSwitchLock();
         const list = Array.isArray(payload && payload.accounts) ? payload.accounts : [];
         if (!list.length) throw new Error('导入文件中没有账号数据');
         ensureDirs(DATA_DIR);
@@ -28953,7 +29290,7 @@ function handleApi(req, res) {
         // 切到当前已在使用的账号是无操作：拿备份重写宿主登录位只可能把后台刚刷新
         // 或刚导入的旧快照塞回宿主，与正在使用的链抢跑换发触发吊销。
         if (sourceUid && sourceUid === uid) {
-          invalidateCurrentAccountCache();
+          invalidateCurrentAccountCache(); alignSharedPersonaForSameAccount(uid);
           if (PROFILE.kind !== 'codebuddy') {
             return json(res, 200, {
               ok: true, uid, nickname: sourceAccount.nickname || '',
@@ -30137,7 +30474,7 @@ if (PROFILE.capabilities.modelRateLimitSource === 'ide-log') {
 setTimeout(() => { runAccountTokenKeepalive('startup').catch(() => {}); }, 20000).unref?.();
 const accountTokenKeepaliveTimer = setInterval(() => {
   runAccountTokenKeepalive('interval').catch(() => {});
-}, 6 * 3600 * 1000);
+}, ACCOUNT_TOKEN_KEEPALIVE_INTERVAL_MS);
 accountTokenKeepaliveTimer.unref && accountTokenKeepaliveTimer.unref();
 // 首次启动初始化（新电脑 / 数据目录为空时）：内置壁纸 + WorkDaddy 主题 + 默认蒙版 10%
 initBuiltinAssets();

@@ -1,10 +1,61 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const { readAutomations, writeAutomations } = require('./automation');
+const { readAutomations, writeAutomations, validateTask } = require('./automation');
 const { previewPackage } = require('./automation-packages');
 const { encodeZip, decodeZip, MAX_BYTES, MAX_ENTRY_BYTES } = require('./automation-zip');
 const MAX_TASKS = 200;
+
+function taskDefinition(task) {
+  if (!task || typeof task !== 'object') return null;
+  const { compatible, manualRunnable, builtinManaged, ...definition } = task;
+  return definition;
+}
+
+/** 设置导出附带的任务定义：去掉运行时字段，跳过内置任务与超过单任务上限的条目。 */
+function exportDefinitions(tasks, options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const excluded = opts.excludeIds instanceof Set ? opts.excludeIds : new Set(Array.isArray(opts.excludeIds) ? opts.excludeIds : []);
+  const out = [];
+  let skipped = 0;
+  for (const task of Array.isArray(tasks) ? tasks : []) {
+    if (!task || typeof task !== 'object' || typeof task.id !== 'string' || !task.id) { skipped += 1; continue; }
+    if (excluded.has(task.id)) continue;
+    const definition = taskDefinition(task);
+    if (Buffer.byteLength(JSON.stringify(definition), 'utf8') > MAX_ENTRY_BYTES) { skipped += 1; continue; }
+    if (out.length >= MAX_TASKS) { skipped += 1; continue; }
+    out.push(definition);
+  }
+  return { tasks: out, skipped };
+}
+
+/** 设置导入附带的任务定义：相同 ID 跳过、内置任务跳过、新任务一律停用等用户手动启用。 */
+function importDefinitions(dataDir, definitions, options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const excluded = opts.excludeIds instanceof Set ? opts.excludeIds : new Set(Array.isArray(opts.excludeIds) ? opts.excludeIds : []);
+  const list = Array.isArray(definitions) ? definitions : [];
+  const tasks = readAutomations(dataDir);
+  const existing = new Set(tasks.map((task) => String(task && task.id || '')));
+  const added = [];
+  let skippedExisting = 0;
+  let skippedInvalid = 0;
+  let skippedLimit = 0;
+  for (const raw of list.slice(0, MAX_TASKS)) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) { skippedInvalid += 1; continue; }
+    if (Buffer.byteLength(JSON.stringify(raw), 'utf8') > MAX_ENTRY_BYTES) { skippedInvalid += 1; continue; }
+    let task;
+    try { task = validateTask(raw, opts.profileId); } catch (_) { skippedInvalid += 1; continue; }
+    const id = String(task.id || '');
+    if (!id || existing.has(id) || excluded.has(id)) { skippedExisting += 1; continue; }
+    if (tasks.length + added.length >= MAX_TASKS) { skippedLimit += 1; continue; }
+    task.enabled = false;
+    task.updatedAt = Date.now();
+    existing.add(id);
+    added.push(task);
+  }
+  if (added.length) writeAutomations(dataDir, [...added, ...tasks]);
+  return { imported: added.length, skippedExisting, skippedInvalid, skippedLimit, ids: added.map((task) => task.id) };
+}
 function exportTasks(tasks, ids) {
   if (!Array.isArray(ids) || !ids.length || ids.length > MAX_TASKS || ids.some(id => typeof id !== 'string')) throw new Error('请先勾选要导出的任务');
   const selected = [...new Set(ids)].map(id => {
@@ -110,4 +161,4 @@ function readTransferBody(req) {
     });
   });
 }
-module.exports = { exportTasks, previewImport, importTasks, readTransferBody };
+module.exports = { exportTasks, previewImport, importTasks, exportDefinitions, importDefinitions, readTransferBody };

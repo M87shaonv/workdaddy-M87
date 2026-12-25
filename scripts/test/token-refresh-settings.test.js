@@ -58,7 +58,7 @@ test('设置默认 7 天只接受 3 / 7 / 14，损坏或非法值回退默认且
   assert.deepEqual(readTokenRefreshSettings(dir), { advanceDays: 14 });
 });
 
-function refreshSandbox(t, authOverrides, advanceDays) {
+function refreshSandbox(t, authOverrides, advanceDays, overrides) {
   const start = daemonSource.indexOf('async function performAccountTokenRefresh(uid, options) {');
   const end = daemonSource.indexOf('async function refreshAllAccountTokensOnPanelOpen() {');
   assert.ok(start > 0 && end > start, '找不到换发函数');
@@ -76,6 +76,8 @@ function refreshSandbox(t, authOverrides, advanceDays) {
   }, authOverrides || {});
   fs.writeFileSync(file, JSON.stringify({ account: { uid: 'u1' }, auth }));
   const refreshCalls = [];
+  const failures = [];
+  const marked = [];
   const sandbox = {
     fs, JSON, String, Object, Date, Map, Promise, Number,
     DAEMON_VERSION: 'test',
@@ -103,7 +105,8 @@ function refreshSandbox(t, authOverrides, advanceDays) {
       return { ok: false, error: 'HTTP 500' };
     },
     isAuthRejectedError: () => false,
-    markAccountAuthRejected: () => {},
+    markAccountAuthRejected: (uid, signature, error) => { marked.push({ uid, signature, error }); },
+    recordAccountTokenRefreshFailure: (uid, signature, error) => { failures.push({ uid, signature, error }); },
     acquireAccountChainLock: () => 'lock',
     releaseAccountChainLock: () => {},
     redactDiagnosticText: (value) => String(value || ''),
@@ -111,10 +114,11 @@ function refreshSandbox(t, authOverrides, advanceDays) {
     syncCodeBuddyCliAuthForUid: () => {},
     syncOfficialSharedPeerSession: () => {},
     rewritePeerSessionFile: () => {},
+    ...(overrides || {}),
   };
   vm.createContext(sandbox);
   vm.runInContext(daemonSource.slice(start, end), sandbox);
-  return { sandbox, refreshCalls };
+  return { sandbox, refreshCalls, failures, marked };
 }
 
 test('daemon 按账号设置的提前量续期，每天最多自动一次，force 不受限', async (t) => {
@@ -147,6 +151,112 @@ test('daemon 按账号设置的提前量续期，每天最多自动一次，forc
   assert.equal(older.refreshCalls.length, 1);
 });
 
+test('换发失败写入检查结果，服务端吊销只标记拒绝', async (t) => {
+  const failed = refreshSandbox(t, {}, 14);
+  await failed.sandbox.performAccountTokenRefresh('u1', {});
+  assert.equal(failed.failures.length, 1);
+  assert.equal(failed.failures[0].error, 'HTTP 500');
+  assert.equal(failed.marked.length, 0);
+
+  const rejected = refreshSandbox(t, {}, 14, { isAuthRejectedError: () => true });
+  await rejected.sandbox.performAccountTokenRefresh('u1', {});
+  assert.equal(rejected.failures.length, 0);
+  assert.equal(rejected.marked.length, 1);
+});
+
+test('续期检查结果按账号落盘：失败不冒充凭据，成功清除失败，签名变化重置', (t) => {
+  const start = daemonSource.indexOf('function rememberTokenRefreshSuccess(uid, file, auth, meta) {');
+  const end = daemonSource.indexOf('/**\n * 有效期必须来自实际持有的凭据', start);
+  assert.ok(start > 0 && end > start, '找不到续期状态记录函数');
+  const dir = tempDir(t);
+  const file = path.join(dir, 'u1.info');
+  fs.writeFileSync(file, '{}');
+  const state = { accounts: {} };
+  let notified = 0;
+  const sandbox = {
+    fs, JSON, String, Date, Object, Number,
+    accountBackupSignature: () => 'sig-1',
+    loadTokenRefreshState: () => state,
+    saveTokenRefreshState: () => {},
+    normalizeTokenTimestamp: normalizeTimestamp,
+    redactDiagnosticText: (value) => String(value || ''),
+    notifyAccountsUpdated: () => { notified += 1; },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(daemonSource.slice(start, end), sandbox);
+
+  sandbox.recordAccountTokenRefreshFailure('u1', 'sig-1', 'HTTP 500');
+  const failed = state.accounts.u1;
+  assert.equal(failed.signature, 'sig-1');
+  assert.equal(failed.credentialsPersisted, false);
+  assert.equal(failed.lastAttemptOk, false);
+  assert.equal(failed.lastAttemptError, 'HTTP 500');
+  assert.ok(failed.lastAttemptAt > 0);
+  assert.equal(notified, 1);
+  const firstAttempt = sandbox.tokenRefreshAttemptFor('u1', 'sig-1', null);
+  assert.deepEqual({ at: firstAttempt.at, ok: firstAttempt.ok }, { at: failed.lastAttemptAt, ok: false });
+  assert.equal(sandbox.tokenRefreshAttemptFor('u1', 'sig-2', null), null, '签名不一致的旧记录不能下发');
+  const rejectedAttempt = sandbox.tokenRefreshAttemptFor('u1', 'sig-1', { rejectedAt: 123 });
+  assert.deepEqual({ at: rejectedAttempt.at, ok: rejectedAttempt.ok }, { at: 123, ok: false });
+
+  const now = Date.now();
+  sandbox.rememberTokenRefreshSuccess('u1', file, { lastRefreshTime: now - 5000, expiresAt: now + 20 * DAY_MS }, { refreshAttempt: true });
+  assert.deepEqual({ credentialsPersisted: state.accounts.u1.credentialsPersisted, lastAttemptOk: state.accounts.u1.lastAttemptOk },
+    { credentialsPersisted: true, lastAttemptOk: true });
+  assert.equal(state.accounts.u1.lastAttemptError, undefined);
+
+  sandbox.recordAccountTokenRefreshFailure('u1', 'sig-1', 'timeout');
+  assert.equal(state.accounts.u1.credentialsPersisted, true, '同签名失败保留凭据有效期来源');
+  assert.equal(state.accounts.u1.expiresAt, now + 20 * DAY_MS);
+  assert.equal(state.accounts.u1.lastAttemptOk, false);
+
+  sandbox.rememberTokenRefreshSuccess('u1', file, { lastRefreshTime: now, expiresAt: now + 28 * DAY_MS });
+  assert.equal(state.accounts.u1.lastAttemptAt, undefined, '登录/接回宿主登录态不算续期检查');
+  assert.equal(state.accounts.u1.lastAttemptOk, undefined);
+
+  sandbox.recordAccountTokenRefreshFailure('u1', 'sig-2', 'HTTP 502');
+  assert.equal(state.accounts.u1.credentialsPersisted, false, '签名变化不能沿用旧凭据字段');
+  assert.equal(state.accounts.u1.expiresAt, undefined);
+  assert.equal(state.accounts.u1.lastRefreshTime, undefined);
+});
+
+test('账号快照下发每账号续期检查结果，吊销以拒绝时间为准', (t) => {
+  const start = daemonSource.indexOf('function tokenRefreshAttemptFor(uid, signature, rejected) {');
+  const end = daemonSource.indexOf('/** 刷新备份账号凭证', start);
+  assert.ok(start > 0 && end > start, '找不到账号快照函数');
+  const dir = tempDir(t);
+  const file = path.join(dir, 'u1.info');
+  fs.writeFileSync(file, '{}');
+  const state = { accounts: { u1: { signature: 'sig-1', lastAttemptAt: 1700000000111, lastAttemptOk: false }, u2: { signature: 'old', lastAttemptAt: 1700000000222, lastAttemptOk: true } } };
+  let rejected = null;
+  let persisted = null;
+  const sandbox = {
+    DATA_DIR: dir,
+    listAccounts: () => [{ uid: 'u1' }, { uid: 'u2' }],
+    accountBackupFile: () => file,
+    accountBackupSignature: () => 'sig-1',
+    backupAuthRuntimeCache: new Map(),
+    persistedAccountRejection: () => rejected,
+    persistedTokenRefreshState: () => persisted,
+    foreignChainOwner: () => null,
+    readSessionFile: () => null,
+    loadTokenRefreshState: () => state,
+    normalizeTokenTimestamp: normalizeTimestamp,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(daemonSource.slice(start, end), sandbox);
+  let rows = sandbox.listAccountsWithRuntimeTokenCache();
+  assert.deepEqual({ at: rows[0].tokenRefreshAttempt.at, ok: rows[0].tokenRefreshAttempt.ok }, { at: 1700000000111, ok: false });
+  assert.equal(rows[1].tokenRefreshAttempt, undefined, '签名不一致的旧记录不下发');
+
+  rejected = { rejectedAt: 1700000000333, rejectedReason: 'revoked' };
+  persisted = { expiresAt: 444, refreshExpiresAt: 555, lastRefreshTime: 111 };
+  rows = sandbox.listAccountsWithRuntimeTokenCache();
+  assert.equal(rows[0].authRejected, true);
+  assert.deepEqual({ at: rows[0].tokenRefreshAttempt.at, ok: rows[0].tokenRefreshAttempt.ok }, { at: 1700000000333, ok: false }, '吊销以 authRejectedAt 为检查结果');
+  assert.equal(rows[0].tokenExpiresAt, 444);
+});
+
 test('daemon 暴露续期设置读写接口并读取共享目录阈值', () => {
   assert.match(daemonSource, /req\.method === 'GET' && p === '\/api\/token-refresh-settings'/);
   assert.match(daemonSource, /req\.method === 'POST' && p === '\/api\/token-refresh-settings'/);
@@ -154,6 +264,9 @@ test('daemon 暴露续期设置读写接口并读取共享目录阈值', () => {
   assert.match(daemonSource, /setTokenRefreshSettings\(sharedDataDir\(\), body\)/);
   assert.match(daemonSource, /const advanceMs = tokenRefreshAdvanceMs\(sharedDataDir\(\)\);/);
   assert.match(daemonSource, /shouldRefreshAccessToken\(auth, now, advanceMs\)/);
+  assert.match(daemonSource, /const tokenRefresh = readTokenRefreshSettings\(sharedDataDir\(\)\);/);
+  assert.match(daemonSource, /accounts: withUsage, tokenRefresh, tokenKeepalive/);
+  assert.match(daemonSource, /accounts: withLimits, tokenRefresh, tokenKeepalive/);
 });
 
 test('账号设置弹窗提供 3 / 7 / 14 天分段胶囊，读取当前档位并在保存时提交', async () => {
@@ -167,6 +280,8 @@ test('账号设置弹窗提供 3 / 7 / 14 天分段胶囊，读取当前档位�
     assert.match(body, new RegExp(`name="wbs-token-refresh-days" value="${days}"`), `缺少 ${days} 天选项`);
   }
   assert.match(body, /tokenRefreshSettings\.save\(\)\.then\(savePersonaSettings\)/);
+  assert.match(body, /if \(CAPS\.accounts\) refresh\(\);/);
+  assert.match(injectSource, /state\.tokenRefreshAdvanceDays = tokenAdvanceDays\(data\.tokenRefresh && data\.tokenRefresh\.advanceDays\);/);
 
   const start = injectSource.indexOf('function setupTokenRefreshSettings(mask) {');
   const end = injectSource.indexOf('function openAccountOrderModal() {', start);
