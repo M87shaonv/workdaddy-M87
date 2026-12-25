@@ -4034,6 +4034,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   var WBS_ACCOUNT_NOTE_HOVER_KEY = 'workdaddy.account.noteHover.' + PROFILE_ID;
   var WBS_GROWTH_PLAN_HOVER_KEY = 'workdaddy.account.growthPlanHover.' + PROFILE_ID;
   var WBS_CREDIT_DETAIL_HOVER_KEY = 'workdaddy.account.creditDetailHover.' + PROFILE_ID;
+  var WBS_TOKEN_DETAIL_HOVER_KEY = 'workdaddy.account.tokenDetailHover.' + PROFILE_ID;
   var WBS_I18N_EN = {
     '搜索全部账号的会话内容': 'Search sessions across all accounts…',
     '搜索全部账号的会话内容': 'Search sessions across all accounts',
@@ -4119,6 +4120,21 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     "自动续期": "Auto refresh",
     "登录凭据到期前提前续期": "Refresh credentials before they expire",
     "提前续期天数": "Refresh ahead",
+    "到期前 {n} 天续期": "Refresh {n} days before expiry",
+    "续期状态": "Refresh status",
+    "上次检查": "Last check",
+    "尚未到续期时间": "Not due for refresh yet",
+    "已进入续期窗口 打开面板时自动检查": "In the refresh window. Checked when the panel opens.",
+    "今日已续期 明天再次检查": "Refreshed today. Check again tomorrow.",
+    "上次续期失败 将自动重试": "Last refresh failed. Retrying automatically.",
+    "距离到期不足 1 天 打开面板时自动检查": "Less than 1 day left. Checked when the panel opens.",
+    "凭据已过期 请在当前设备重新登录": "Credentials expired. Sign in again on this device.",
+    "凭据已失效 需重新登录": "Credentials are no longer valid. Sign in again.",
+    "尚未检查": "Not checked yet",
+    "续期成功": "Refresh succeeded",
+    "待续期": "Refresh due",
+    "已续期": "Refreshed",
+    "续期失败": "Refresh failed",
     "所有账号使用同一份个性化设置": "Use the same personalization settings across accounts.",
     "每个账号使用各自的个性化设置 已同步的内容会保留": "Use separate personalization settings per account. Previously synced copies are kept.",
     "共享设置来源": "Shared settings source",
@@ -4149,6 +4165,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     "账号格式无效": "Invalid account ID",
     '账号备注': 'Account note',
     '鼠标悬浮显示账号备注': 'Show account note on hover',
+    '鼠标悬浮显示自动续期': 'Show auto refresh on hover',
     '查看或编辑账号备注': 'View or edit account note',
     '暂无备注 点击添加': 'No note yet. Click to add…',
     '未保存 ': 'Unsaved ·',
@@ -5520,7 +5537,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
   var accountMaskEnabled = false;
   try { accountMaskEnabled = localStorage.getItem(WBS_ACCOUNT_MASK_KEY) === '1'; } catch (_) {}
-  var state = { accounts: [], current: null, open: false, batchRunning: false, sharedPoolEnabled: false, creditRunId: 0, creditRefreshGeneration: {}, activityRunId: 0, dailyProgressRunId: 0, dailyProgressForceNext: false, dailyProgressRefreshing: {}, dailyProgressRefreshErrors: {}, dailyClaimedExpanded: {}, streakClaiming: {}, creditRemaining: 0, creditSummaryValue: null, mask: accountMaskEnabled, sessionCopyNotice: null, sessionCopyDetailsModal: null, sessionCopyNoticePollTimer: null, sessionCopyNoticeChecked: false, sessionCopyNoticeActiveAttempts: 0 };
+  var state = { accounts: [], current: null, open: false, batchRunning: false, sharedPoolEnabled: false, tokenRefreshAdvanceDays: 7, creditRunId: 0, creditRefreshGeneration: {}, activityRunId: 0, dailyProgressRunId: 0, dailyProgressForceNext: false, dailyProgressRefreshing: {}, dailyProgressRefreshErrors: {}, dailyClaimedExpanded: {}, streakClaiming: {}, creditRemaining: 0, creditSummaryValue: null, mask: accountMaskEnabled, sessionCopyNotice: null, sessionCopyDetailsModal: null, sessionCopyNoticePollTimer: null, sessionCopyNoticeChecked: false, sessionCopyNoticeActiveAttempts: 0 };
   var currentBuild = null;
   // 当前注入的 daemon 版本号（由 daemon.js 注入时把 __WBS_VERSION__ 替换为 DAEMON_VERSION）
   // 「关于」tab 直接展示，升级 daemon 后这里自动同步
@@ -19982,7 +19999,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     function showStatusPopover(anchor, html, kind, placement) {
       var popup = ensureStatusPopover();
       statusPopoverOwner = anchor;
-      popup.className = 'wbs-status-popover wbs-daily-popover is-' + kind + (kind === 'credit' ? ' is-passive' : '');
+      popup.className = 'wbs-status-popover wbs-daily-popover is-' + kind + (kind === 'credit' || kind === 'token' ? ' is-passive' : '');
       popup.innerHTML = html;
       popup.hidden = false;
       positionStatusPopover(anchor, placement);
@@ -20016,6 +20033,40 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       showStatusPopover(segment, creditPopoverHtml(segment), 'credit', 'above');
     }
 
+    // 有效期格悬浮详情：提前续期天数与上次检查结果；同样是共享浮层的被动内容，
+    // 不拦截指针，也不抢占已固定的成长计划 / 模型限制浮层。
+    var tokenTooltipCell = null;
+    function findTokenCell(target) {
+      var node = target;
+      while (node && node !== accountsPane) {
+        if (node.nodeType === 1 && node.classList && node.classList.contains('wbs-token-cell')) return node;
+        node = node.parentNode;
+      }
+      return null;
+    }
+    function hideTokenTooltip() {
+      var previous = tokenTooltipCell;
+      tokenTooltipCell = null;
+      if (!previous) return;
+      hideStatusPopover(previous);
+    }
+    function hideTokenTooltipWithin(node) {
+      if (!tokenTooltipCell || !node || !node.contains) return;
+      if (node.contains(tokenTooltipCell)) hideTokenTooltip();
+    }
+    function showTokenTooltip(cell) {
+      if (!cell || !tokenDetailHoverEnabled()) return;
+      if (statusPopoverOwner && statusPopoverOwner !== cell) return;
+      var uid = cell.getAttribute('data-token-uid') || '';
+      var account = null;
+      for (var i = 0; i < state.accounts.length; i++) {
+        if (String(state.accounts[i].uid) === uid) { account = state.accounts[i]; break; }
+      }
+      if (!account) return;
+      tokenTooltipCell = cell;
+      showStatusPopover(cell, tokenDetailHtml(account), 'token', 'above');
+    }
+
     if (accountsPane) {
       var accountImportMode = 'encrypted';
       // 卡片积分条：悬浮哪个分段就显示哪个分段自己的积分与有效期，不整条汇总。
@@ -20031,8 +20082,22 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       });
       listen(accountsPane, 'scroll', hideCreditTooltip, true);
       listen(window, 'resize', hideCreditTooltip);
+      // 有效期格：悬浮显示自动续期设置与上次检查结果。
+      listen(accountsPane, 'mouseover', function (event) {
+        var cell = findTokenCell(event.target);
+        if (!cell || cell === tokenTooltipCell) return;
+        showTokenTooltip(cell);
+      });
+      listen(accountsPane, 'mouseout', function (event) {
+        var from = findTokenCell(event.target);
+        var to = findTokenCell(event.relatedTarget);
+        if (from && from !== to) hideTokenTooltip();
+      });
+      listen(accountsPane, 'scroll', hideTokenTooltip, true);
+      listen(window, 'resize', hideTokenTooltip);
       registerDisposer(function () {
         hideCreditTooltip();
+        hideTokenTooltip();
         if (statusPopover) { statusPopover.remove(); statusPopover = null; }
       });
     }
@@ -20052,7 +20117,16 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (!root) return;
       root.classList.toggle('wbs-acct-note-hover-off', !accountNoteHoverEnabled());
     }
+    function tokenDetailHoverEnabled() {
+      try { return localStorage.getItem(WBS_TOKEN_DETAIL_HOVER_KEY) !== '0'; } catch (_) { return true; }
+    }
+    // 关闭「鼠标悬浮显示自动续期」后，有效期格恢复默认光标且不再弹出续期详情。
+    function applyTokenHoverState() {
+      if (!root) return;
+      root.classList.toggle('wbs-acct-token-hover-off', !tokenDetailHoverEnabled());
+    }
     applyAccountNoteHoverState();
+    applyTokenHoverState();
     // 账号 pane 初始化：顶部 导出/导入 工具栏 + 列表容器 + 底部退出登录按钮（原 foot 的 logout 迁移到账号 tab）
     if (accountsPane) {
       accountsPane.innerHTML =
@@ -20278,6 +20352,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<label class="wbs-account-settings-toggle"><span>鼠标悬浮显示账号备注</span><span class="wbs-switch"><input type="checkbox" data-account-note-hover><span class="wbs-switch-slider"></span></span></label>' +
         (CAPS.growthDaily !== false ? '<label class="wbs-account-settings-toggle"><span>鼠标悬浮显示成长计划</span><span class="wbs-switch"><input type="checkbox" data-growth-plan-hover><span class="wbs-switch-slider"></span></span></label>' : '') +
         '<label class="wbs-account-settings-toggle"><span>鼠标悬浮显示积分明细</span><span class="wbs-switch"><input type="checkbox" data-credit-detail-hover><span class="wbs-switch-slider"></span></span></label>' +
+        '<label class="wbs-account-settings-toggle"><span>鼠标悬浮显示自动续期</span><span class="wbs-switch"><input type="checkbox" data-token-detail-hover><span class="wbs-switch-slider"></span></span></label>' +
         '</div>' +
         '<section data-token-refresh-settings><div class="wbs-account-settings-section">自动续期</div>' +
         '<div class="wbs-account-settings-hint">登录凭据到期前提前续期</div>' +
@@ -20297,6 +20372,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       mask.querySelector('[data-account-note-hover]').checked = accountNoteHoverEnabled();
       if (growthToggle) growthToggle.checked = growthPlanHoverEnabled();
       mask.querySelector('[data-credit-detail-hover]').checked = creditDetailHoverEnabled();
+      mask.querySelector('[data-token-detail-hover]').checked = tokenDetailHoverEnabled();
       var busy = false;
       function close() {
         if (busy) return;
@@ -20324,6 +20400,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var noteHover = mask.querySelector('[data-account-note-hover]').checked;
         var growthHover = growthToggle ? growthToggle.checked : growthPlanHoverEnabled();
         var creditHover = mask.querySelector('[data-credit-detail-hover]').checked;
+        var tokenHover = mask.querySelector('[data-token-detail-hover]').checked;
         busy = true;
         mask.querySelectorAll('button,input,select').forEach(function (node) { node.disabled = true; });
         mask.querySelector('[data-order-save]').textContent = '保存中';
@@ -20331,11 +20408,16 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           try { localStorage.setItem(WBS_ACCOUNT_NOTE_HOVER_KEY, noteHover ? '1' : '0'); } catch (_) {}
           try { localStorage.setItem(WBS_GROWTH_PLAN_HOVER_KEY, growthHover ? '1' : '0'); } catch (_) {}
           try { localStorage.setItem(WBS_CREDIT_DETAIL_HOVER_KEY, creditHover ? '1' : '0'); } catch (_) {}
+          try { localStorage.setItem(WBS_TOKEN_DETAIL_HOVER_KEY, tokenHover ? '1' : '0'); } catch (_) {}
           applyAccountNoteHoverState();
+          applyTokenHoverState();
           if (!noteHover && typeof closeAccountNotePopover === 'function') closeAccountNotePopover();
           if (!growthHover && typeof closeDailyProgressPopover === 'function') closeDailyProgressPopover();
           if (!creditHover) hideCreditTooltip();
+          if (!tokenHover) hideTokenTooltip();
           busy = false; close();
+          // 自动续期档位保存在共享目录，保存后立刻重读账号快照，让有效期格按新阈值重绘。
+          if (CAPS.accounts) refresh();
         }).catch(function (error) {
           busy = false;
           mask.querySelectorAll('button,input,select').forEach(function (node) { node.disabled = false; });
@@ -21402,6 +21484,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       try { if (typeof accountNoteHoverEnabled === 'function') prefs.accountNoteHover = !!accountNoteHoverEnabled(); } catch (_) {}
       try { if (typeof growthPlanHoverEnabled === 'function') prefs.growthPlanHover = !!growthPlanHoverEnabled(); } catch (_) {}
       try { if (typeof creditDetailHoverEnabled === 'function') prefs.creditDetailHover = !!creditDetailHoverEnabled(); } catch (_) {}
+      try { if (typeof tokenDetailHoverEnabled === 'function') prefs.tokenDetailHover = !!tokenDetailHoverEnabled(); } catch (_) {}
       return prefs;
     }
 
@@ -21424,7 +21507,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (typeof prefs.creditDetailHover === 'boolean') {
         try { localStorage.setItem(WBS_CREDIT_DETAIL_HOVER_KEY, prefs.creditDetailHover ? '1' : '0'); } catch (_) {}
       }
+      if (typeof prefs.tokenDetailHover === 'boolean') {
+        try { localStorage.setItem(WBS_TOKEN_DETAIL_HOVER_KEY, prefs.tokenDetailHover ? '1' : '0'); } catch (_) {}
+      }
       try { if (typeof applyAccountNoteHoverState === 'function') applyAccountNoteHoverState(); } catch (_) {}
+      try { if (typeof applyTokenHoverState === 'function') applyTokenHoverState(); } catch (_) {}
+      if (prefs.tokenDetailHover === false) {
+        try { if (typeof hideTokenTooltip === 'function') hideTokenTooltip(); } catch (_) {}
+      }
     }
 
     // 导出账号：密码必填，daemon 使用随机 salt 加密后触发浏览器下载。
@@ -35526,6 +35616,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         try { syncSessionModule(); } catch (e) {} // 每次打开面板刷新会话模块（开关+快捷短语，含外部修改）
       } else {
         if (typeof hideCreditTooltip === 'function') hideCreditTooltip();
+        if (typeof hideTokenTooltip === 'function') hideTokenTooltip();
         if (typeof closeDailyProgressPopover === 'function') closeDailyProgressPopover();
         state.accountRefreshId = (state.accountRefreshId || 0) + 1;
         state.activityRunId++;
@@ -40500,12 +40591,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // 摘要行里的手机号与有效期。渲染与刷新都走这里，避免两处拼一样的标签导致走形。
     function accountMetaCellsHtml(account) {
       if (!account) return '';
-      var ts = tokenState(account.tokenExpiresAt, account);
+      var ts = tokenState(account.tokenExpiresAt, account, state.tokenRefreshAdvanceDays);
       var isUinMode = !account.phone;
       var idLbl = account.phone ? '手机' : (account.uin ? 'UIN' : '账号');
+      var tokenTag = ts.tag ? '<span class="wbs-token-tag' + (ts.warn ? ' is-warn' : '') + '">' + esc(ts.tag) + '</span>' : '';
       return '<div class="wbs-mi wbs-phone-cell' + (isUinMode ? ' wbs-uin-cell' : '') + '">' +
         '<span class="wbs-lbl">' + idLbl + '</span><span class="wbs-val">' + esc(accountDisplayId(account, state.mask)) + '</span></div>' +
-        '<div class="wbs-mi wbs-token-cell"><span class="wbs-lbl">有效期至</span><span class="wbs-val' + (ts.warn ? ' wbs-warn' : '') + '">' + esc(ts.label) + '</span></div>';
+        '<div class="wbs-mi wbs-token-cell' + (ts.warn ? ' is-warn' : '') + (ts.renewing ? ' is-renewing' : '') + '" data-token-uid="' + escAttr(account.uid || '') + '">' +
+        '<span class="wbs-lbl">有效期至</span><span class="wbs-val' + (ts.warn ? ' wbs-warn' : '') + '">' + esc(ts.label) + '</span>' + tokenTag + '</div>';
     }
 
     function nearestCreditExpiry(account) {
@@ -40989,10 +41082,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       // 但身份失效/恢复会改变操作按钮形态（复制账号 ↔ 切换），必须进键：
       // 另一产品重新登录并镜像新凭据后，只刷新徽标会把卡片显示成「健康」却仍停在复制按钮上。
       var rows = state.accounts.map(function (a) {
+        var attempt = a.tokenRefreshAttempt || null;
         return [a.uid, a.nickname, a.phone, a.uin, a.type, a.enterpriseName, a.tokenExpiresAt, a.authValid,
-          isIdentityExpired(a), a.authRejected === true, a.creditExpired === true];
+          isIdentityExpired(a), a.authRejected === true, a.creditExpired === true,
+          attempt ? attempt.at : '', attempt ? attempt.ok === true : ''];
       }).sort(function (a, b) { return String(a[0]).localeCompare(String(b[0])); });
-      return JSON.stringify([state.current && state.current.uid, rows]);
+      return JSON.stringify([state.current && state.current.uid, tokenAdvanceDays(state.tokenRefreshAdvanceDays), rows]);
     }
 
     function closeSessionCopyNotice() {
@@ -41485,15 +41580,95 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
     }
 
-    // token 过期状态：< 7 天 / 已过期 -> 红字高亮
-    function tokenState(expiresAt, account) {
-      if (isIdentityExpired(account) && expiresAt) return { warn: true, expired: true, label: '已过期 ' + fmtDateTime(expiresAt) };
-      if (!expiresAt) return { warn: false, label: '-' };
-      var diff = expiresAt - Date.now();
-      if (diff < 0) return { warn: true, expired: true, label: '已过期 ' + fmtDateTime(expiresAt) };
-      if (diff < 24 * 3600 * 1000) return { warn: true, label: '即将过期 ' + fmtDateTime(expiresAt) };
-      if (diff < 7 * 24 * 3600 * 1000) return { warn: true, label: fmtDateTime(expiresAt) };
-      return { warn: false, label: fmtDate(expiresAt) };
+    // token 过期状态：续期窗口阈值跟随账号设置里的提前续期天数（3 / 7 / 14 天，默认 7），
+    // 与 daemon 的 tokenRefreshAdvanceMs 同源。进入续期窗口属于自动续期的正常阶段，
+    // 只做中性提示；不足 24 小时、已过期或续期失败才标红。
+    function tokenAdvanceDays(value) {
+      var days = Number(value);
+      return days === 3 || days === 7 || days === 14 ? days : 7;
+    }
+
+    function tokenTimeMs(value) {
+      var n = Number(value);
+      if (!isFinite(n) || n <= 0) return 0;
+      return n < 1e11 ? n * 1000 : n;
+    }
+
+    function tokenRefreshFailed(account) {
+      var attempt = account && account.tokenRefreshAttempt;
+      if (!attempt || attempt.ok !== false) return false;
+      var at = tokenTimeMs(attempt.at);
+      if (!at) return false;
+      // 失败之后若已有更晚的成功换发（lastRefreshTime 更新），不再显示失败。
+      return at >= tokenTimeMs(account.lastRefreshTime);
+    }
+
+    function tokenRefreshedToday(account, now) {
+      var last = tokenTimeMs(account && account.lastRefreshTime);
+      return last > 0 && now - last < 24 * 3600 * 1000;
+    }
+
+    function tokenState(expiresAt, account, advanceDays) {
+      var days = tokenAdvanceDays(advanceDays);
+      var rejected = !!(account && account.authRejected === true);
+      if (isIdentityExpired(account) && expiresAt) {
+        return { level: 'expired', warn: true, expired: true, label: '已过期 ' + fmtDateTime(expiresAt), tag: '' };
+      }
+      if (!expiresAt) return { level: 'unknown', warn: false, label: '-', tag: '' };
+      var expiresMs = Number(expiresAt);
+      if (!isFinite(expiresMs)) expiresMs = Date.parse(String(expiresAt));
+      if (!isFinite(expiresMs)) return { level: 'unknown', warn: false, label: '-', tag: '' };
+      var now = Date.now();
+      var diff = expiresMs - now;
+      if (diff <= 0) return { level: 'expired', warn: true, expired: true, label: '已过期 ' + fmtDateTime(expiresMs), tag: '' };
+      if (diff < 24 * 3600 * 1000) return { level: 'urgent', warn: true, renewing: true, label: '即将过期 ' + fmtDateTime(expiresMs), tag: '' };
+      if (diff >= days * 24 * 3600 * 1000) return { level: 'ok', warn: false, label: fmtDate(expiresMs), tag: '' };
+      // 已进入续期窗口：自动续期会按设置提前换发，不再按固定 7 天阈值标红。
+      if (rejected) return { level: 'renewing', warn: false, renewing: true, label: fmtDateTime(expiresMs), tag: '' };
+      if (tokenRefreshFailed(account)) return { level: 'failed', warn: true, renewing: true, label: fmtDateTime(expiresMs), tag: '续期失败' };
+      if (tokenRefreshedToday(account, now)) return { level: 'renewing', warn: false, renewing: true, label: fmtDateTime(expiresMs), tag: '已续期' };
+      return { level: 'renewing', warn: false, renewing: true, label: fmtDateTime(expiresMs), tag: '待续期' };
+    }
+
+    // 有效期悬浮详情：提前续期天数、当前续期状态与上次检查结果。
+    function tokenDetailHtml(account) {
+      if (!account) return '';
+      var days = tokenAdvanceDays(state.tokenRefreshAdvanceDays);
+      var ts = tokenState(account.tokenExpiresAt, account, days);
+      var rejected = account.authRejected === true;
+      var attempt = account.tokenRefreshAttempt || null;
+      var attemptAt = tokenTimeMs(attempt && attempt.at);
+      var attemptOk = !!(attempt && attempt.ok === true && attemptAt);
+      var attemptFailed = !!(attempt && attempt.ok === false && attemptAt);
+      var expiryText = account.tokenExpiresAt ? fmtDateTime(account.tokenExpiresAt) : '未知';
+      var statusText;
+      if (rejected) statusText = '凭据已失效 需重新登录';
+      else if (ts.expired) statusText = '凭据已过期 请在当前设备重新登录';
+      else if (ts.level === 'unknown') statusText = '有效期未知';
+      else if (ts.level === 'urgent') statusText = '距离到期不足 1 天 打开面板时自动检查';
+      else if (ts.level === 'failed') statusText = '上次续期失败 将自动重试';
+      else if (ts.tag === '已续期') statusText = '今日已续期 明天再次检查';
+      else if (ts.level === 'renewing') statusText = '已进入续期窗口 打开面板时自动检查';
+      else statusText = '尚未到续期时间';
+      var lastText;
+      if (rejected) {
+        var rejectedAt = tokenTimeMs(account.authRejectedAt);
+        lastText = rejectedAt ? fmtDateTime(rejectedAt) + ' 凭据已失效' : '凭据已失效';
+      } else if (attemptFailed) lastText = fmtDateTime(attemptAt) + ' 续期失败';
+      else if (attemptOk) lastText = fmtDateTime(attemptAt) + ' 续期成功';
+      else lastText = '尚未检查';
+      // 异常状态标红、已续期/续期成功标绿，其余保持中性，便于扫一眼分辨续期进度。
+      var statusTone = '';
+      if (rejected || ts.expired || ts.level === 'failed' || ts.level === 'urgent') statusTone = ' is-warn';
+      else if (ts.tag === '已续期') statusTone = ' is-ok';
+      var lastTone = rejected || attemptFailed ? ' is-warn' : (attemptOk ? ' is-ok' : '');
+      return '<div class="wbs-token-tip">' +
+        '<div class="wbs-daily-popover-head"><strong>自动续期</strong><span>到期前 ' + days + ' 天续期</span></div>' +
+        '<div class="wbs-token-tip-rows">' +
+        '<div class="wbs-token-tip-row"><span>有效期至</span><b>' + esc(expiryText) + '</b></div>' +
+        '<div class="wbs-token-tip-row' + statusTone + '"><span>续期状态</span><b>' + esc(statusText) + '</b></div>' +
+        '<div class="wbs-token-tip-row' + lastTone + '"><span>上次检查</span><b>' + esc(lastText) + '</b></div>' +
+        '</div></div>';
     }
 
     // 账号被服务端吊销 / 同链被其它产品持有时的明确原因：不能只反复显示笼统的「登录身份过期」。
@@ -41581,6 +41756,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var previous = state.accounts;
       var currentChanged = previous.length > 0 && (state.current && state.current.uid) !== (data.current && data.current.uid);
       state.sharedPoolEnabled = !!data.sharedPoolEnabled;
+      state.tokenRefreshAdvanceDays = tokenAdvanceDays(data.tokenRefresh && data.tokenRefresh.advanceDays);
       state.current = data.current;
       state.accounts = mergeAccountSnapshot(previous, data.accounts || []);
       // 页面重载后还没有积分缓存，或刚切换账号：等本轮积分齐备后校正一次顺序。
@@ -41603,6 +41779,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       state.accountLayoutKey = layoutKey;
       if (!list) { list = el('div', 'wbs-acct-list'); accountsPane.insertBefore(list, accountsPane.firstChild); }
       if (typeof closeAccountNotePopover === 'function') closeAccountNotePopover();
+      if (typeof hideTokenTooltipWithin === 'function') hideTokenTooltipWithin(list);
       list.innerHTML = '';
       if (!state.accounts.length) {
         // 宿主名不能写死：CodeDaddy 的宿主是 CodeBuddy，文案里出现 WorkBuddy 会让
@@ -42088,6 +42265,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (cell) {
           // 不再整格隐藏/清空：过期时由 creditBlockHtml 展示「登录身份过期」诊断文案
           cell.classList.remove('wbs-credit-hidden');
+          if (typeof hideTokenTooltipWithin === 'function') hideTokenTooltipWithin(cell);
           cell.innerHTML = creditBlockHtml(account.credits, account.creditSegments, account, accountMetaCellsHtml(account));
           var switchBtn = cards[i].querySelector('.wbs-acc-switch');
           if (switchBtn) switchBtn.style.display = '';
@@ -42412,6 +42590,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (state.accounts[j].uid === uid) { account = state.accounts[j]; break; }
       }
       elCredit.classList.remove('wbs-credit-hidden');
+      if (typeof hideTokenTooltipWithin === 'function') hideTokenTooltipWithin(elCredit);
       elCredit.innerHTML = creditBlockHtml(credits, segments || [], account, accountMetaCellsHtml(account));
       updateHealthBadgeForCard(card, account);
       var cellSwitch = card.querySelector('.wbs-acc-switch');
@@ -43280,7 +43459,23 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-daily-streak-label{display:inline-grid;align-items:center;justify-items:center;font-size:11px;line-height:1;font-weight:600;white-space:nowrap;font-variant-numeric:tabular-nums;color:inherit}.wbs-daily-streak-label>*{grid-area:1/1}.wbs-streak-ghost{visibility:hidden;height:0;overflow:hidden;pointer-events:none}.wbs-daily-streak-label.is-loading,.wbs-daily-streak-label.is-fail{color:inherit}.wbs-daily-streak-label.is-zero{opacity:.5}',
     '.wbs-status-popover{position:fixed;z-index:2147483647;width:306px;box-sizing:border-box;padding:12px;border:1px solid var(--wb-border-subtle,rgba(20,24,32,.14));border-radius:11px;background:color-mix(in srgb,var(--wb-bg-popover,#fff) 96%,transparent);color:var(--wb-color-text-primary,#1f1f1f);box-shadow:0 16px 42px rgba(20,24,32,.16),inset 0 1px 0 rgba(255,255,255,.5);backdrop-filter:blur(20px) saturate(1.08);-webkit-backdrop-filter:blur(20px) saturate(1.08);font:12px/1.45 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;pointer-events:auto}.wbs-status-popover.is-daily{width:620px;max-width:calc(100vw - 16px);max-height:calc(100vh - 16px);overflow-y:auto;overscroll-behavior:contain;scrollbar-width:none}',
     '.wbs-status-popover.is-daily::-webkit-scrollbar,.wbs-growth-task-list::-webkit-scrollbar{display:none}',
-    '.wbs-status-popover.is-passive{pointer-events:none}.wbs-status-popover.is-credit{height:auto;min-height:0;max-height:calc(100vh - 16px);overflow:auto;overflow-wrap:anywhere}.wbs-status-popover[hidden]{display:none!important}.wbs-daily-popover-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:9px}.wbs-daily-popover-head strong{font-size:12px;font-weight:700;white-space:nowrap}.wbs-daily-popover-head span{color:var(--wb-icon-tertiary,#7c818b);font-size:10px;font-variant-numeric:tabular-nums}.wbs-daily-refresh-time{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}',
+    '.wbs-status-popover.is-passive{pointer-events:none}.wbs-status-popover.is-credit{height:auto;min-height:0;max-height:calc(100vh - 16px);overflow:auto;overflow-wrap:anywhere}.wbs-status-popover.is-token{width:288px;height:auto;min-height:0;max-height:calc(100vh - 16px);overflow:auto;overflow-wrap:anywhere}.wbs-status-popover[hidden]{display:none!important}.wbs-token-tip-row{display:flex;align-items:baseline;justify-content:space-between;gap:12px;padding:4px 0;font-size:12px;line-height:1.5}.wbs-token-tip-row span{flex:0 0 auto;color:var(--wb-color-text-secondary,#5f6368)}.wbs-token-tip-row b{min-width:0;text-align:right;font-weight:650;color:var(--wb-color-text-primary,#1f1f1f);overflow-wrap:anywhere}.wbs-daily-popover-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:9px}.wbs-daily-popover-head strong{font-size:12px;font-weight:700;white-space:nowrap}.wbs-daily-popover-head span{color:var(--wb-icon-tertiary,#7c818b);font-size:10px;font-variant-numeric:tabular-nums}.wbs-daily-refresh-time{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}',
+    // 自动续期悬浮详情：标题栏与三行信息分区，标签弱化、数值等宽数字右对齐；
+    // 异常状态标红、已续期/续期成功标绿。触发格悬浮显示手指光标，关闭开关后恢复默认箭头。
+    '.wbs-status-popover.is-token{width:300px;max-width:calc(100vw - 16px);padding:0;border-radius:12px}',
+    '.wbs-token-tip .wbs-daily-popover-head{align-items:center;gap:10px;margin:0;padding:11px 14px 10px;border-bottom:1px solid color-mix(in srgb,var(--wb-color-text-secondary,#5f6368) 16%,transparent)}',
+    '.wbs-token-tip .wbs-daily-popover-head strong{font-size:13px;line-height:1.3;font-weight:700;letter-spacing:.01em}',
+    '.wbs-token-tip .wbs-daily-popover-head span{flex:0 1 auto;min-width:0;padding:2px 7px;border:1px solid color-mix(in srgb,var(--wb-color-text-secondary,#5f6368) 18%,transparent);border-radius:999px;background:color-mix(in srgb,var(--wb-color-text-secondary,#5f6368) 10%,transparent);color:var(--wb-color-text-secondary,#5f6368);font-size:10px;line-height:1.5;font-weight:500;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+    '.wbs-token-tip-rows{padding:2px 14px 6px}',
+    '.wbs-token-tip-row{display:flex;align-items:baseline;justify-content:space-between;gap:14px;padding:7px 0;font-size:12px;line-height:1.5}',
+    '.wbs-token-tip-row+.wbs-token-tip-row{border-top:1px solid color-mix(in srgb,var(--wb-color-text-secondary,#5f6368) 14%,transparent)}',
+    '.wbs-token-tip-row span{flex:0 0 auto;color:var(--wb-color-text-secondary,#5f6368);font-weight:500}',
+    '.wbs-token-tip-row b{min-width:0;max-width:206px;text-align:right;font-weight:600;font-variant-numeric:tabular-nums;color:var(--wb-color-text-primary,#1f1f1f);overflow-wrap:anywhere}',
+    '.wbs-token-tip-row.is-warn b{color:#f53f3f}',
+    '.wbs-token-tip-row.is-ok b{color:#1f7a45}',
+    ':is(html.cb-dark,html[data-theme="dark"],body[data-vscode-theme-name*="dark" i],body[data-vscode-theme-name*="night" i]) .wbs-token-tip-row.is-ok b{color:#7ad39a}',
+    '.wbs-token-cell,.wbs-token-cell *{cursor:pointer}',
+    '.wbs-root.wbs-acct-token-hover-off .wbs-token-cell,.wbs-root.wbs-acct-token-hover-off .wbs-token-cell *{cursor:default}',
     '.wbs-daily-popover-head-actions{display:inline-flex;min-width:0;align-items:center;justify-content:flex-end;gap:6px}.wbs-daily-popover-close{display:inline-flex;width:22px;height:22px;flex:0 0 22px;align-items:center;justify-content:center;padding:0;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--wb-icon-secondary,var(--wb-color-text-secondary,#666));cursor:pointer}.wbs-daily-popover-close:hover{background:var(--wb-bg-hover,rgba(127,127,127,.12));color:var(--wb-color-text-primary,#1f1f1f)}.wbs-daily-popover-close:focus-visible{outline:2px solid var(--wb-accent-blue,var(--wb-color-text-primary,#1f1f1f));outline-offset:1px}.wbs-daily-popover-close svg{width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round}',
     '.wbs-daily-refresh-spinner{width:9px;height:9px;box-sizing:border-box;border:1.5px solid color-mix(in srgb,var(--wbs-ring-growth) 25%,transparent);border-top-color:var(--wbs-ring-growth);border-radius:50%;animation:wbs-daily-spin .72s linear infinite}@keyframes wbs-daily-spin{to{transform:rotate(360deg)}}',
     '.wbs-daily-detail{display:grid;grid-template-columns:8px 72px minmax(0,1fr);align-items:center;gap:7px;min-height:31px;margin-top:5px;padding:0 9px;border:1px solid var(--wb-border-subtle,rgba(20,24,32,.1));border-radius:8px;background:color-mix(in srgb,var(--wb-bg-secondary,#f6f7f8) 72%,transparent)}',
@@ -43309,6 +43504,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-phone-cell .wbs-lbl,.wbs-credit-left .wbs-lbl{display:none}',
     '.wbs-token-cell .wbs-lbl{width:48px}',
     '.wbs-phone-cell .wbs-val,.wbs-token-cell .wbs-val{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    '.wbs-token-tag{display:inline-flex;align-items:center;flex:0 0 auto;height:16px;padding:0 5px;border:1px solid color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 12%,transparent);border-radius:999px;background:color-mix(in srgb,var(--wb-bg-tertiary,#f0f0f0) 72%,transparent);color:var(--wb-color-text-secondary,#5f6368);font-size:10px;line-height:1;font-weight:600;white-space:nowrap}',
+    '.wbs-token-tag.is-warn{color:#f53f3f;border-color:color-mix(in srgb,#f53f3f 30%,transparent);background:color-mix(in srgb,#f53f3f 10%,transparent)}',
     '.wbs-lbl{color:var(--wb-icon-tertiary,#999);flex-shrink:0;width:60px;white-space:nowrap}',
     '.wbs-val{color:var(--wb-color-text-primary,#1f1f1f);font-variant-numeric:tabular-nums;word-break:break-all}',
     '.wbs-warn{color:#f53f3f;font-weight:600}',

@@ -3351,7 +3351,7 @@ function normalizeSyncPreferences(input) {
   const out = {};
   if (!input || typeof input !== 'object') return out;
   if (input.language === 'zh' || input.language === 'en') out.language = input.language;
-  for (const key of ['accountMask', 'accountNoteHover', 'growthPlanHover', 'creditDetailHover']) {
+  for (const key of ['accountMask', 'accountNoteHover', 'growthPlanHover', 'creditDetailHover', 'tokenDetailHover']) {
     if (typeof input[key] === 'boolean') out[key] = input[key];
   }
   return out;

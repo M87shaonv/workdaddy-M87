@@ -252,12 +252,15 @@ test('每日保活：已吊销计 skipped 且不安排退避，真实失败计 f
   assert.equal(refreshes, 2);
   assert.equal(rejected.getState().failures, 0);
   assert.equal(rejected.timers.length, 0);
+  assert.ok(rejected.getState().nextRunAt > Date.now(), '成功后要给出下次例行检查时间');
 
   const failed = keepaliveSandbox(async () => ({ error: 'network down' }));
   const failedResult = await failed.sandbox.runAccountTokenKeepalive('startup');
   assert.equal(failedResult.failed, 2);
   assert.ok(failed.getState().failures >= 1);
   assert.equal(failed.timers.length, 1);
+  assert.deepEqual(Array.from(failed.getState().lastResult.errors), ['network down'], '失败原因要随保活状态下发');
+  assert.ok(failed.getState().nextRunAt > Date.now(), '退避重试时间要随保活状态下发');
 });
 
 test('吊销后本地出现同账号新链时安全接回并解除拒绝，无新链时不误清', () => {

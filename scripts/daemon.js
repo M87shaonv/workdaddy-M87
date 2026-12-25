@@ -9745,11 +9745,14 @@ function markAccountAuthRejected(uid, signature, reason, credentialKey) {
   const accounts = loadTokenRefreshState().accounts;
   const previous = accounts[String(uid)] || {};
   if (previous.authRejected === true && previous.signature === signature) return;
+  const rejectedAt = Date.now();
   accounts[String(uid)] = {
     signature,
     credentialsPersisted: false,
     authRejected: true,
-    rejectedAt: Date.now(),
+    rejectedAt,
+    lastAttemptAt: rejectedAt,
+    lastAttemptOk: false,
     rejectedReason: redactDiagnosticText(String(reason || ''), 120),
     ...(key ? { credentialKey: key } : {}),
   };
@@ -10847,18 +10850,60 @@ function releaseAccountChainLock(file) {
 }
 /* [account-live-chain] end */
 
-function rememberTokenRefreshSuccess(uid, file, auth) {
+function rememberTokenRefreshSuccess(uid, file, auth, meta) {
   const signature = accountBackupSignature(file);
   if (!signature) return;
   const lastRefreshTime = normalizeTokenTimestamp(auth && auth.lastRefreshTime) || Date.now();
-  loadTokenRefreshState().accounts[String(uid)] = {
+  const record = {
     signature,
     credentialsPersisted: true,
     lastRefreshTime,
     expiresAt: normalizeTokenTimestamp(auth && auth.expiresAt),
     refreshExpiresAt: normalizeTokenTimestamp(auth && auth.refreshExpiresAt),
   };
+  // 只有真正发起换发并成功的路径才写「上次检查」；无感登录、接回宿主登录态与宿主换发合并
+  // 只更新凭据并清掉旧失败记录，避免把登录时间当成续期检查结果。
+  if (meta && meta.refreshAttempt === true) {
+    record.lastAttemptAt = Date.now();
+    record.lastAttemptOk = true;
+  }
+  loadTokenRefreshState().accounts[String(uid)] = record;
   saveTokenRefreshState();
+}
+
+/** 记录一次失败的续期检查（非服务端吊销）。只存结论与脱敏后的短错误，不含任何令牌内容。
+ *  同一签名保留原有凭据字段；签名变化说明凭据已被替换，重置为最小记录，避免把旧凭据的
+ *  expiresAt / lastRefreshTime 当作新凭据的有效期展示。 */
+function recordAccountTokenRefreshFailure(uid, signature, error) {
+  if (!signature) return;
+  const key = String(uid || '');
+  if (!key) return;
+  const accounts = loadTokenRefreshState().accounts;
+  const previous = accounts[key];
+  const same = !!(previous && previous.signature === signature);
+  const base = same ? previous : {};
+  accounts[key] = Object.assign({}, base, {
+    signature,
+    credentialsPersisted: same && previous.credentialsPersisted === true,
+    lastAttemptAt: Date.now(),
+    lastAttemptOk: false,
+    lastAttemptError: redactDiagnosticText(String(error || ''), 120),
+  });
+  saveTokenRefreshState();
+  // 失败结果要立刻反映到账号卡片；这里只触发面板重读快照，不会再次发起续期。
+  try { if (typeof notifyAccountsUpdated === 'function') notifyAccountsUpdated(); } catch (_) {}
+}
+
+/** 最近一次真实续期检查的结果；服务端吊销以 authRejectedAt 为准，跳过类路径不记录。 */
+function tokenRefreshAttemptFor(uid, signature, rejected) {
+  if (rejected && rejected.rejectedAt) return { at: rejected.rejectedAt, ok: false };
+  try {
+    const record = loadTokenRefreshState().accounts[String(uid || '')];
+    if (!record || record.signature !== signature) return null;
+    const at = normalizeTokenTimestamp(record.lastAttemptAt);
+    if (!at) return null;
+    return { at, ok: record.lastAttemptOk === true };
+  } catch (_) { return null; }
 }
 
 /**
@@ -10907,12 +10952,14 @@ function listAccountsWithRuntimeTokenCache() {
     const auth = cached && cached.signature === signature && cached.root && cached.root.auth
       ? cached.root.auth
       : persisted;
-    if (!auth) return rejectedFields ? Object.assign({}, account, rejectedFields) : account;
+    const attempt = tokenRefreshAttemptFor(account.uid, signature, rejected);
+    const attemptFields = attempt ? { tokenRefreshAttempt: attempt } : null;
+    if (!auth) return Object.assign({}, account, rejectedFields, attemptFields);
     return Object.assign({}, account, {
       tokenExpiresAt: auth.expiresAt || null,
       refreshExpiresAt: auth.refreshExpiresAt || null,
       lastRefreshTime: auth.lastRefreshTime || null,
-    }, rejectedFields);
+    }, rejectedFields, attemptFields);
   });
 }
 
@@ -11013,7 +11060,7 @@ function persistRefreshedAccount(uid, file, root, stored, sourceSignature, sourc
     return { root: targetRoot, refreshed: true, persisted: false, error: 'write-account-failed' };
   }
   backupAuthRuntimeCache.delete(uid);
-  rememberTokenRefreshSuccess(uid, file, (targetRoot && targetRoot.auth) || root.auth);
+  rememberTokenRefreshSuccess(uid, file, (targetRoot && targetRoot.auth) || root.auth, { refreshAttempt: true });
   if (raced) log(`[token-refresh] 账号 ${uid} 备份在换发期间被改写 已把新凭据合并写回`);
   return { root: targetRoot, refreshed: true, persisted: true };
 }
@@ -11206,6 +11253,8 @@ async function performAccountTokenRefresh(uid, options) {
       log(`[token-refresh] 账号 ${uid} 刷新失败: ${redactDiagnosticText(result.error, 300)}`);
       if (isAuthRejectedError(result.error)) {
         markAccountAuthRejected(uid, sourceSignature, result.error, typeof accountCredentialKeyFromAuth === 'function' ? accountCredentialKeyFromAuth(auth) : '');
+      } else {
+        recordAccountTokenRefreshFailure(uid, sourceSignature, result.error);
       }
       return { root, refreshed: false, error: result.error };
     }
@@ -11243,6 +11292,7 @@ async function refreshAllAccountTokensOnPanelOpen() {
   const task = (async () => {
     const accounts = listAccounts(DATA_DIR);
     const results = new Array(accounts.length);
+    const failedErrors = [];
     let next = 0;
     const worker = async () => {
       while (next < accounts.length) {
@@ -11251,13 +11301,21 @@ async function refreshAllAccountTokensOnPanelOpen() {
         try {
           const result = await refreshAccountBackupToken(uid, { dailyKeepalive: true });
           const rejected = result.rejected === true;
+          const errorText = typeof result.error === 'string' ? result.error.trim() : '';
+          if (errorText && !rejected && failedErrors.length < 3 && !failedErrors.includes(errorText)) {
+            failedErrors.push(typeof redactDiagnosticText === 'function' ? redactDiagnosticText(errorText, 120) : errorText.slice(0, 120));
+          }
           results[index] = {
             refreshed: result.refreshed === true,
             skipped: result.skipped === true || rejected,
             rejected,
             failed: !!result.error && !rejected,
           };
-        } catch (_) {
+        } catch (error) {
+          const errorText = String(error && error.message || error || '').trim();
+          if (errorText && failedErrors.length < 3 && !failedErrors.includes(errorText)) {
+            failedErrors.push(typeof redactDiagnosticText === 'function' ? redactDiagnosticText(errorText, 120) : errorText.slice(0, 120));
+          }
           results[index] = { refreshed: false, skipped: false, rejected: false, failed: true };
         }
       }
@@ -11270,6 +11328,7 @@ async function refreshAllAccountTokensOnPanelOpen() {
       skipped: results.filter((item) => item && item.skipped).length,
       rejected: results.filter((item) => item && item.rejected).length,
       failed: results.filter((item) => item && item.failed).length,
+      errors: failedErrors,
     };
   })();
   const wrapped = task.finally(() => {
@@ -11285,6 +11344,7 @@ async function refreshAllAccountTokensOnPanelOpen() {
  * 失败按 30 分钟→6 小时退避重试；已被服务端吊销（rejected）的账号只计入 skipped，
  * 绝不再重试——重放死 refresh token 会触发账号级复用检测，连坐吊销其它产品正在用的会话。
  */
+const ACCOUNT_TOKEN_KEEPALIVE_INTERVAL_MS = 6 * 3600 * 1000;
 let accountTokenKeepaliveState = { lastRunAt: 0, lastResult: null, failures: 0, nextRunAt: 0 };
 let accountTokenKeepaliveRetryTimer = null;
 function scheduleAccountTokenKeepaliveRetry(failures) {
@@ -11306,7 +11366,8 @@ async function runAccountTokenKeepalive(reason) {
       lastRunAt: Date.now(),
       lastResult: { ...result, reason },
       failures: failures > 0 ? accountTokenKeepaliveState.failures + 1 : 0,
-      nextRunAt: 0,
+      // 成功后展示下一次例行检查时间；有失败时下面会被退避重试时间覆盖。
+      nextRunAt: Date.now() + ACCOUNT_TOKEN_KEEPALIVE_INTERVAL_MS,
     };
     log(`[token-refresh] 每日保活(${reason}): total=${result.total} refreshed=${result.refreshed} skipped=${result.skipped} rejected=${Number(result.rejected) || 0} failed=${result.failed}`);
     if (failures > 0) scheduleAccountTokenKeepaliveRetry(accountTokenKeepaliveState.failures);
@@ -25319,6 +25380,7 @@ function handleApi(req, res) {
 
   if (req.method === 'GET' && p === '/api/accounts') {
     const accounts = listAccountsWithRuntimeTokenCache();
+    const tokenRefresh = readTokenRefreshSettings(sharedDataDir());
     const checkinAutomationEnabled = readCurrentAutomations().some(task => task.enabled && stepsContainCheckin(task.steps));
     const sharedPoolEnabled = !!(PROFILE.capabilities && PROFILE.capabilities.sharedPool) && readSharedSessionPool(DATA_DIR).enabled;
     const cache = loadCheckinCache();
@@ -25362,11 +25424,11 @@ function handleApi(req, res) {
             const withUsage = withLimits.map((account) => summaries[account.uid]
               ? Object.assign({}, account, { todayUsage: summaries[account.uid] })
               : account);
-            return json(res, 200, { ok: true, checkinAutomationEnabled, sharedPoolEnabled, current: currentAccount(), primaryUid: primaryAccountStore.get(), accountOrder: getAccountOrder(DATA_DIR), accounts: withUsage, tokenKeepalive: accountTokenKeepaliveState });
+            return json(res, 200, { ok: true, checkinAutomationEnabled, sharedPoolEnabled, current: currentAccount(), primaryUid: primaryAccountStore.get(), accountOrder: getAccountOrder(DATA_DIR), accounts: withUsage, tokenRefresh, tokenKeepalive: accountTokenKeepaliveState });
           })
           .catch((error) => {
             log('[credits-usage] 读取本地今日用量失败: ' + error.message);
-            return json(res, 200, { ok: true, checkinAutomationEnabled, sharedPoolEnabled, current: currentAccount(), primaryUid: primaryAccountStore.get(), accountOrder: getAccountOrder(DATA_DIR), accounts: withLimits, tokenKeepalive: accountTokenKeepaliveState });
+            return json(res, 200, { ok: true, checkinAutomationEnabled, sharedPoolEnabled, current: currentAccount(), primaryUid: primaryAccountStore.get(), accountOrder: getAccountOrder(DATA_DIR), accounts: withLimits, tokenRefresh, tokenKeepalive: accountTokenKeepaliveState });
           });
         });
       });
@@ -30137,7 +30199,7 @@ if (PROFILE.capabilities.modelRateLimitSource === 'ide-log') {
 setTimeout(() => { runAccountTokenKeepalive('startup').catch(() => {}); }, 20000).unref?.();
 const accountTokenKeepaliveTimer = setInterval(() => {
   runAccountTokenKeepalive('interval').catch(() => {});
-}, 6 * 3600 * 1000);
+}, ACCOUNT_TOKEN_KEEPALIVE_INTERVAL_MS);
 accountTokenKeepaliveTimer.unref && accountTokenKeepaliveTimer.unref();
 // 首次启动初始化（新电脑 / 数据目录为空时）：内置壁纸 + WorkDaddy 主题 + 默认蒙版 10%
 initBuiltinAssets();
