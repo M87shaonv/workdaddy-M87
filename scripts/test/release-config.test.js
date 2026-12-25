@@ -189,13 +189,13 @@ test('真实根合规检查：缺文件、空或不可读 NOTICE 都报错且不
 });
 
 test('发布计划按版本变化或资产不完整触发，CLI 输出机器可读决策', () => {
-  assert.equal(EXPECTED_ASSETS, 22);
+  assert.equal(EXPECTED_ASSETS, 26);
   const plan = (overrides) => planRelease({ version: '5.2.0.5', ...overrides });
   assert.deepEqual(plan({ tagExists: false, assetCount: -1 }), { release: true, reason: 'version-changed' });
-  assert.deepEqual(plan({ tagExists: true, assetCount: 20 }), { release: true, reason: 'incomplete-assets' });
-  assert.deepEqual(plan({ tagExists: true, assetCount: 22 }), { release: false, reason: 'already-released' });
-  assert.deepEqual(plan({ tagExists: true, assetCount: 22, force: true }), { release: true, reason: 'forced' });
-  assert.throws(() => plan({ version: '', tagExists: true, assetCount: 22 }), /版本号无效/);
+  assert.deepEqual(plan({ tagExists: true, assetCount: 24 }), { release: true, reason: 'incomplete-assets' });
+  assert.deepEqual(plan({ tagExists: true, assetCount: 26 }), { release: false, reason: 'already-released' });
+  assert.deepEqual(plan({ tagExists: true, assetCount: 26, force: true }), { release: true, reason: 'forced' });
+  assert.throws(() => plan({ version: '', tagExists: true, assetCount: 26 }), /版本号无效/);
   const result = spawnSync(process.execPath, ['scripts/release-plan.js', '--version', '5.2.0.5', '--tag-exists', 'false', '--asset-count', '-1'], { cwd: ROOT, encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /^release=true$/m);

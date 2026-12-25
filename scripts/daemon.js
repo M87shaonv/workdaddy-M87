@@ -981,8 +981,8 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 // 1.2.81：在共享目标分支加入视频壁纸及失败重试、主题路径边界修复。
 // 1.2.85：成长计划连续登录奖励支持在面板内直接领取到对应账号。
 // 模型页额度：宿主不下发 freeQuota 时按官方 rate-limit progress 代查。
-const DAEMON_VERSION = '5.2.0.19';
-const DAEMON_BUILD_ID = 'release-5.2.0.19-official-space-groups';
+const DAEMON_VERSION = '5.2.0.20';
+const DAEMON_BUILD_ID = 'release-5.2.0.20-official-space-groups';
 // 进程启动时刻：面板重启等待用它和 pid 一起判断「服务确实换了一个进程」。
 // 只比版本号会在同版本重建包（版本号不变）时永远判不出结果。
 const DAEMON_STARTED_AT = Date.now();
@@ -1243,6 +1243,9 @@ const UPDATE_DIR = path.join(DATA_DIR, 'update'); // 下载/解包目录
 const UPDATE_CHECK_CACHE = path.join(DATA_DIR, 'update-check.json');
 const UPDATE_ATTEMPT_FILE = path.join(UPDATE_DIR, 'last-attempt.json');
 const UPDATE_DEBUG_LOG = path.join(UPDATE_DIR, 'update-debug.log');
+// 轻量更新尝试标记：真正开始应用前写入；成功后新版 daemon 会清理，失败回滚后
+// 旧 daemon 看到同版本标记就改用完整安装包，避免反复撞同一个失败的轻量更新。
+const RUNTIME_FALLBACK_FILE = path.join(UPDATE_DIR, 'runtime-fallback.json');
 // 更新状态机（面板轮询用）：idle | checking | downloading | verifying | installing | done | error
 const updateState = {
   status: 'idle',
@@ -1278,6 +1281,10 @@ const updateState = {
   // 同一版本、同一安装包在各个源上的下载地址。下载失败时按这个列表换源，
   // 而不是在同一个被墙/404 的 URL 上重试到放弃。
   mirrors: [],
+  // Windows 更新模式：runtime = 只下载轻量运行时包并替换 scripts/；full = 完整安装包。
+  updateMode: 'full',
+  // 选择轻量更新时保留完整安装包信息：下载失败或轻量应用回滚后自动回退完整包。
+  fullUpdate: null,
 };
 let updateTimer = null;
 let updateDownloadPromise = null;
@@ -1299,6 +1306,110 @@ function mergeUpdateSourceCooldowns(raw) {
     if (!UPDATE_SOURCES.some((source) => source.id === id)) continue;
     if (Number.isFinite(value) && value > now) updateSourceCooldowns[id] = value;
   }
+}
+
+function readRuntimeFallbackMarker() {
+  try {
+    const marker = JSON.parse(fs.readFileSync(RUNTIME_FALLBACK_FILE, 'utf8'));
+    const version = String((marker && marker.version) || '').replace(/^v/i, '').trim();
+    if (!version) return null;
+    if (semverCompare(version, DAEMON_VERSION) <= 0) {
+      try { fs.rmSync(RUNTIME_FALLBACK_FILE, { force: true }); } catch (_) {}
+      return null;
+    }
+    return { version, at: Number(marker.at) || 0 };
+  } catch (_) {
+    return null;
+  }
+}
+
+function runtimeFallbackBlocked(version) {
+  const latest = String(version || '').replace(/^v/i, '').trim();
+  const marker = readRuntimeFallbackMarker();
+  return !!(latest && marker && semverCompare(marker.version, latest) === 0);
+}
+
+function writeRuntimeFallbackMarker(version) {
+  try {
+    fs.mkdirSync(UPDATE_DIR, { recursive: true });
+    fs.writeFileSync(RUNTIME_FALLBACK_FILE, JSON.stringify({
+      version: String(version || '').replace(/^v/i, '').trim(),
+      at: Date.now(),
+    }), { mode: 0o600 });
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function fullUpdateFieldsFrom(full) {
+  if (!full || !full.assetName || !full.dmgUrl) return null;
+  const sha = normalizeAssetSha256(full.assetSha256) || normalizeAssetSha256(full.dmgSha256);
+  return {
+    assetName: full.assetName,
+    dmgUrl: full.dmgUrl,
+    dmgSize: Number(full.dmgSize) || 0,
+    assetSha256: sha,
+    dmgSha256: sha,
+    assetFromManifest: full.assetFromManifest === true,
+    assetProfileId: full.assetProfileId || PROFILE.id,
+    checksumsUrl: full.checksumsUrl || null,
+    mirrors: Array.isArray(full.mirrors) ? full.mirrors : [],
+  };
+}
+
+function applyFullUpdateToState(full) {
+  const fields = fullUpdateFieldsFrom(full);
+  if (!fields) return false;
+  Object.assign(updateState, fields, {
+    updateMode: 'full',
+    fullUpdate: null,
+    downloaded: false,
+    verified: false,
+    packagePath: null,
+    error: null,
+  });
+  return true;
+}
+
+function normalizeCachedUpdateMode(cache) {
+  if (!cache || cache.updateMode !== 'runtime') return cache;
+  const latest = String(cache.latest || '').replace(/^v/i, '').trim();
+  if (!latest || !runtimeFallbackBlocked(latest)) return cache;
+  const full = fullUpdateFieldsFrom(cache.fullUpdate);
+  if (!full) return cache;
+  return { ...cache, ...full, updateMode: 'full', fullUpdate: null };
+}
+
+function switchUpdateStateToFull() {
+  const full = updateState.fullUpdate;
+  if (!applyFullUpdateToState(full)) return false;
+  try { fs.writeFileSync(UPDATE_CHECK_CACHE, JSON.stringify(updateCachePayload())); } catch (_) {}
+  return true;
+}
+
+// 安装目录里的更新脚本必须真的认识 -RuntimePatch 与 -ExpectedVersion：旧版脚本
+// 收到未知参数会在参数绑定阶段直接退出且写不出回执，面板只能干等到启动宽限超时。
+function windowsRuntimePatchSupported() {
+  try {
+    const script = fs.readFileSync(path.join(WORKDADDY_DIR_WIN, 'scripts', 'apply-update.ps1'), 'utf8');
+    return /\[switch\]\$RuntimePatch/i.test(script) && /\[string\]\$ExpectedVersion/i.test(script);
+  } catch (_) {
+    return false;
+  }
+}
+
+// 轻量更新只有在本地脚本支持、且同一版本还没有失败回滚标记时才可用；
+// 任一条件不满足就切回同一版本的完整安装包，避免重试链路反复下载并应用同一个失败包。
+function switchUnavailableRuntimeToFull(reason) {
+  if (updateState.updateMode !== 'runtime' || !updateState.fullUpdate) return false;
+  const blocked = runtimeFallbackBlocked(updateState.latest);
+  const unsupported = !windowsRuntimePatchSupported();
+  if (!blocked && !unsupported) return false;
+  if (!switchUpdateStateToFull()) return false;
+  log('[update] 轻量更新' + (blocked ? '失败标记生效' : '不受本地更新脚本支持') + ' 改用完整安装包'
+    + (reason ? ' (' + reason + ')' : ''));
+  return true;
 }
 
 // 启动时读取上次成功的更新源（粘性源）与检查缓存/冷却状态：
@@ -1358,6 +1469,30 @@ function buildUpdateMirrors(candidates, selectedCandidate, selectedAsset) {
       checksumsUrl: candidateChecksumsUrl(candidate),
       size: Number(candidate.dmgSize) || 0,
       sha256: candidate.dmgSha256 || null,
+    });
+  };
+  push(selectedCandidate);
+  for (const candidate of candidates) push(candidate);
+  return mirrors;
+}
+
+function buildRuntimeMirrors(candidates, selectedCandidate) {
+  const runtime = selectedCandidate && selectedCandidate.runtime;
+  if (!runtime || !runtime.asset || !runtime.asset.name) return [];
+  const assetName = runtime.asset.name;
+  const mirrors = [];
+  const push = (candidate) => {
+    const entry = candidate && candidate.runtime;
+    if (!entry || !entry.asset || entry.asset.name !== assetName) return;
+    if (!entry.url || !validateAssetUrl(entry.url)) return;
+    if (mirrors.some((item) => item.url === entry.url)) return;
+    mirrors.push({
+      source: candidate.source.id,
+      assetName,
+      url: entry.url,
+      checksumsUrl: candidateChecksumsUrl(candidate),
+      size: Number(entry.size) || 0,
+      sha256: entry.sha256 || null,
     });
   };
   push(selectedCandidate);
@@ -1603,6 +1738,8 @@ function updateCachePayload() {
     dmgSha256: updateState.dmgSha256,
     checksumsUrl: updateState.checksumsUrl,
     mirrors: Array.isArray(updateState.mirrors) ? updateState.mirrors : [],
+    updateMode: updateState.updateMode === 'runtime' ? 'runtime' : 'full',
+    fullUpdate: updateState.fullUpdate || null,
     notes: updateState.notes,
     publishedAt: updateState.publishedAt,
     checkedAt: updateState.checkedAt,
@@ -1612,7 +1749,8 @@ function updateCachePayload() {
   };
 }
 
-function applyCachedUpdateCheck(cache) {
+function applyCachedUpdateCheck(rawCache) {
+  const cache = normalizeCachedUpdateMode(rawCache);
   const cachedLatest = String((cache && cache.latest) || '').replace(/^v/i, '');
   if (!cachedLatest) return false;
   updateState.latest = cachedLatest;
@@ -1627,6 +1765,8 @@ function applyCachedUpdateCheck(cache) {
   updateState.checksumsUrl = cache.checksumsUrl || null;
   // 缓存里不带镜像列表也要能工作：退化成只用当前地址重试。
   updateState.mirrors = Array.isArray(cache.mirrors) ? cache.mirrors : [];
+  updateState.updateMode = cache.updateMode === 'runtime' ? 'runtime' : 'full';
+  updateState.fullUpdate = updateState.updateMode === 'runtime' ? (cache.fullUpdate || null) : null;
   updateState.notes = cache.notes || '';
   updateState.publishedAt = cache.publishedAt || null;
   updateState.checkedAt = cache.checkedAt || Date.now();
@@ -1642,6 +1782,7 @@ function restoreDownloadedUpdateState() {
   let cache = null;
   try { cache = JSON.parse(fs.readFileSync(UPDATE_CHECK_CACHE, 'utf8')); } catch (_) { return false; }
   if (!cache) return false;
+  cache = normalizeCachedUpdateMode(cache);
   const assetName = path.basename(String(cache.assetName || ''));
   if (!assetName || !/\.(exe|zip|dmg|deb)$/i.test(assetName)) return false;
   // 只恢复「本产品资产名 + 确实高于当前版本」的包。共享 WBSWITCH_DATA_DIR、
@@ -1717,6 +1858,9 @@ function checkUpdateWindows(force) {
     return Promise.resolve(updateState);
   }
   if (updateCheckPromise) return updateCheckPromise;
+  // 同一版本刚回滚过轻量更新时，即使还在 60 秒检查冷却里也先把状态切到完整包，
+  // 面板拿到的 assetName / updateMode 立刻就是完整安装包。
+  switchUnavailableRuntimeToFull('check');
   const sinceLastCheck = Date.now() - (updateState.lastCheckAttemptAt || updateState.checkedAt || 0);
   // 非强制请求复用 6 小时缓存；即使 force=1（手动点检查）也至少间隔 60 秒，
   // 避免用户反复开关「关于」面板时每次都打 GitHub API 触发未认证限流。
@@ -1805,18 +1949,39 @@ function checkUpdateWindows(force) {
       ));
       const selectedCandidate = packageCandidate || latestCandidate;
       const selectedAsset = selectedCandidate.asset || null;
+      const latest = latestCandidate.latest;
       const checksumsAsset = (selectedCandidate.rel.assets || []).find((item) =>
         item && item.name === 'SHA256SUMS.txt' &&
         typeof item.browser_download_url === 'string' &&
         item.browser_download_url.startsWith(selectedCandidate.source.downloadRoot + '/') &&
         validateAssetUrl(item.browser_download_url)
       ) || null;
-      const latest = latestCandidate.latest;
+      const runtime = IS_WIN && !IS_PORTABLE_WIN && selectedAsset &&
+        windowsRuntimePatchSupported() &&
+        selectedCandidate.runtime && selectedCandidate.runtime.asset ? selectedCandidate.runtime : null;
+      const runtimeBlocked = !!(runtime && runtimeFallbackBlocked(latest));
+      const useRuntime = !!(runtime && !runtimeBlocked);
+      const primaryAssetName = useRuntime
+        ? runtime.asset.name
+        : (selectedAsset ? selectedAsset.name : null);
       const previousLatest = updateState.latest;
       const previousAssetName = updateState.assetName;
       const sameDownloadedPackage = updateState.downloaded && updateState.verified &&
         updateState.packagePath && fs.existsSync(updateState.packagePath) &&
-        previousLatest === latest && previousAssetName === (selectedAsset ? selectedAsset.name : null);
+        previousLatest === latest && previousAssetName === primaryAssetName;
+      const fullMirrors = buildUpdateMirrors(candidates, selectedCandidate, selectedAsset);
+      const checksumsUrl = checksumsAsset ? checksumsAsset.browser_download_url : null;
+      const fullUpdate = selectedAsset ? {
+        assetName: selectedAsset.name,
+        dmgUrl: selectedCandidate.dmgUrl,
+        dmgSize: Number(selectedCandidate.dmgSize) || 0,
+        assetSha256: selectedCandidate.dmgSha256 || null,
+        dmgSha256: selectedCandidate.dmgSha256 || null,
+        assetFromManifest: selectedCandidate.assetFromManifest === true,
+        assetProfileId: PROFILE.id,
+        checksumsUrl,
+        mirrors: fullMirrors,
+      } : null;
       updateState.latest = latest;
       updateState.hasUpdate = semverCompare(latest, DAEMON_VERSION) > 0;
       updateState.source = selectedCandidate.source.id;
@@ -1830,16 +1995,18 @@ function checkUpdateWindows(force) {
           : `https://github.com/${UPDATE_REPO}/releases`);
       updateState.notes = String(latestCandidate.rel.body || '').slice(0, 4000);
       updateState.publishedAt = selectedCandidate.rel.published_at || selectedCandidate.rel.created_at || null;
-      updateState.assetName = selectedAsset ? selectedAsset.name : null;
-      updateState.assetFromManifest = !!(selectedAsset && selectedCandidate.assetFromManifest);
+      updateState.assetName = primaryAssetName;
+      updateState.assetFromManifest = !!(selectedAsset && (useRuntime || selectedCandidate.assetFromManifest));
       updateState.assetProfileId = selectedAsset ? PROFILE.id : null;
-      updateState.dmgUrl = selectedCandidate.dmgUrl;
-      updateState.dmgSize = Number(selectedCandidate.dmgSize) || 0;
-      updateState.checksumsUrl = checksumsAsset ? checksumsAsset.browser_download_url : null;
-      updateState.mirrors = buildUpdateMirrors(candidates, selectedCandidate, selectedAsset);
-      updateState.assetSha256 = selectedCandidate.dmgSha256 ||
+      updateState.dmgUrl = useRuntime ? runtime.url : selectedCandidate.dmgUrl;
+      updateState.dmgSize = useRuntime ? (Number(runtime.size) || 0) : (Number(selectedCandidate.dmgSize) || 0);
+      updateState.checksumsUrl = useRuntime ? null : checksumsUrl;
+      updateState.mirrors = useRuntime ? buildRuntimeMirrors(candidates, selectedCandidate) : fullMirrors;
+      updateState.assetSha256 = (useRuntime ? runtime.sha256 : selectedCandidate.dmgSha256) ||
         (sameDownloadedPackage ? updateState.assetSha256 : null);
       updateState.dmgSha256 = updateState.assetSha256;
+      updateState.updateMode = useRuntime ? 'runtime' : 'full';
+      updateState.fullUpdate = useRuntime ? fullUpdate : null;
       if (!sameDownloadedPackage) {
         updateState.downloaded = false;
         updateState.verified = false;
@@ -1855,7 +2022,7 @@ function checkUpdateWindows(force) {
         updateState.message = '发现新版本 v' + latest;
       }
       try { fs.writeFileSync(UPDATE_CHECK_CACHE, JSON.stringify(updateCachePayload())); } catch (_) {}
-      log(`[update] 检查完成: source=${updateState.source} latest=${latest} hasUpdate=${updateState.hasUpdate} asset=${updateState.assetName || 'none'} (current=${DAEMON_VERSION})`);
+      log(`[update] 检查完成: source=${updateState.source} latest=${latest} hasUpdate=${updateState.hasUpdate} asset=${updateState.assetName || 'none'} mode=${updateState.updateMode} (current=${DAEMON_VERSION})`);
       updateDebug('check-result', {
         source: updateState.source,
         current: DAEMON_VERSION,
@@ -1865,6 +2032,8 @@ function checkUpdateWindows(force) {
         assetSize: updateState.dmgSize,
         hasChecksums: !!updateState.checksumsUrl,
         publishedAt: updateState.publishedAt,
+        updateMode: updateState.updateMode,
+        runtimeBlocked,
       });
       return updateState;
     })
@@ -2266,8 +2435,24 @@ function downloadUrlToFile(url, dest, options) {
 
 function downloadUpdateWindows() {
   if (updateDownloadPromise) return updateDownloadPromise;
+  // 上次轻量更新失败回滚后（或本地脚本不支持轻量模式）直接改成下载完整安装包，
+  // 不能复用残留的 Runtime zip 再次撞同一个失败版本。
+  switchUnavailableRuntimeToFull('download');
   updateDownloadPromise = Promise.resolve()
     .then(() => downloadUpdateWindowsInternal())
+    .catch((error) => {
+      // 轻量包下载失败（网络中断/镜像缺文件/哈希不符）不把用户卡死：
+      // 自动切回同一版本的完整安装包重新下载，复用现有完整更新链路。
+      if (updateState.updateMode === 'runtime' && updateState.fullUpdate) {
+        log('[update] 轻量更新包下载失败 自动回退完整安装包: ' + (error && error.message ? error.message : error));
+        updateDebug('runtime-download-fallback', {
+          latest: updateState.latest,
+          error: error && error.message ? error.message : String(error),
+        });
+        if (switchUpdateStateToFull()) return downloadUpdateWindowsInternal();
+      }
+      throw error;
+    })
     .finally(() => { updateDownloadPromise = null; });
   return updateDownloadPromise;
 }
@@ -2816,6 +3001,8 @@ async function applyUpdateWindowsInternal() {
     updateDebug('apply-script-liveness-cleared', { attemptId: stillRunning.attemptId });
     updateState.scriptStillRunning = null;
   }
+  // 回滚标记存在时不得再次应用同一个轻量包：切到完整包后需要重新下载校验。
+  switchUnavailableRuntimeToFull('apply');
   if (!updateState.downloaded || !updateState.verified || !updateState.packagePath) {
     // daemon 可能刚重启过：updateState 是内存态，但安装包与哈希信息都在磁盘上。
     // 先尝试恢复，恢复失败才让用户重新下载。
@@ -2852,6 +3039,13 @@ async function applyUpdateWindowsInternal() {
     updateState.message = '更新包校验失败';
     throw new Error(updateState.error);
   }
+  const runtimeMode = updateState.updateMode === 'runtime';
+  if (runtimeMode && !/\.zip$/i.test(packagePath)) {
+    updateState.status = 'error';
+    updateState.error = '轻量更新包格式无效 已停止安装';
+    updateState.message = '更新包格式无效';
+    throw new Error(updateState.error);
+  }
   // 复用安装目录内已有的 apply-update.ps1：停止 watchdog/客户端、替换文件、
   // 启动新版并验证，失败时回滚。daemon 不直接剪切安装目录。
   const scriptPath = path.join(WORKDADDY_DIR_WIN, 'scripts', 'apply-update.ps1');
@@ -2872,6 +3066,7 @@ async function applyUpdateWindowsInternal() {
     dataDir: DATA_DIR,
     packagePath,
     assetName: updateState.assetName,
+    mode: runtimeMode ? 'runtime' : 'full',
     debugLog: UPDATE_DEBUG_LOG,
   };
   updateState.attemptId = attempt.id;
@@ -2894,6 +3089,7 @@ async function applyUpdateWindowsInternal() {
     packagePath,
     appDir: WORKDADDY_DIR_WIN,
     portable: IS_PORTABLE_WIN,
+    updateMode: runtimeMode ? 'runtime' : 'full',
   });
 
   // 替换程序文件前必须确认客户端进程枚举完整；不可读进程可能仍在运行并锁住文件。
@@ -2935,6 +3131,12 @@ async function applyUpdateWindowsInternal() {
     // watchApplyOutcome 永远读不到 FAILED 回执，面板只能等到超时。
     '-LogPath', path.join(UPDATE_DIR, 'apply.log'),
   ];
+  if (runtimeMode) {
+    if (!writeRuntimeFallbackMarker(updateState.latest)) {
+      log('[update] 轻量更新回退标记写入失败 仍继续应用轻量更新');
+    }
+    args.push('-RuntimePatch', '-ExpectedVersion', String(updateState.latest));
+  }
   await new Promise((resolve, reject) => {
     let settled = false;
     // 显式切到临时目录：daemon 的 cwd 可能是安装目录下的 scripts，
@@ -3037,6 +3239,7 @@ function makeUpdateCandidate(source, rel, order) {
     dmgSize: asset ? (Number(asset.size) || 0) : 0,
     dmgSha256: asset ? (normalizeAssetSha256(asset.digest) || parseSha256Map(notes)[asset.name] || parseSha256(notes)) : null,
     assetFromManifest: false,
+    runtime: null,
   };
 }
 
@@ -3127,7 +3330,7 @@ async function applyManifestCandidate(source, rel, candidate) {
     arch: process.arch,
     manifest,
   });
-  const empty = { ...candidate, asset: null, dmgUrl: null, dmgSize: 0, dmgSha256: null, assetFromManifest: false };
+  const empty = { ...candidate, asset: null, dmgUrl: null, dmgSize: 0, dmgSha256: null, assetFromManifest: false, runtime: null };
   if (!resolved) {
     // 清单存在且版本匹配时以清单为准：没有本产品/平台条目说明该源没提供对应
     // 安装包（例如 Gitee 镜像不含 Linux deb），不再按旧正则猜测。
@@ -3136,6 +3339,32 @@ async function applyManifestCandidate(source, rel, candidate) {
   const url = `${source.downloadRoot}/${rel.tag_name}/${resolved.asset.name}`;
   if (!url.startsWith(source.downloadRoot + '/') || !validateAssetUrl(url)) return empty;
   const notes = candidate.notes || '';
+  let runtime = null;
+  if (IS_WIN && !IS_PORTABLE_WIN) {
+    const runtimeResolved = resolveReleaseAsset(rel, {
+      profileId: PROFILE.id,
+      runtime: true,
+      arch: process.arch,
+      manifest,
+    });
+    if (runtimeResolved && runtimeResolved.fromManifest && runtimeResolved.asset) {
+      const runtimeUrl = `${source.downloadRoot}/${rel.tag_name}/${runtimeResolved.asset.name}`;
+      if (runtimeUrl.startsWith(source.downloadRoot + '/') && validateAssetUrl(runtimeUrl)) {
+        const runtimeSha = runtimeResolved.sha256 ||
+          normalizeAssetSha256(runtimeResolved.asset.digest) ||
+          parseSha256Map(notes)[runtimeResolved.asset.name] ||
+          parseSha256(notes);
+        if (runtimeSha) {
+          runtime = {
+            asset: runtimeResolved.asset,
+            url: runtimeUrl,
+            size: Number(runtimeResolved.size) || Number(runtimeResolved.asset.size) || 0,
+            sha256: runtimeSha,
+          };
+        }
+      }
+    }
+  }
   return {
     ...candidate,
     asset: resolved.asset,
@@ -3146,6 +3375,7 @@ async function applyManifestCandidate(source, rel, candidate) {
       parseSha256Map(notes)[resolved.asset.name] ||
       parseSha256(notes),
     assetFromManifest: resolved.fromManifest === true,
+    runtime,
   };
 }
 
@@ -3197,6 +3427,8 @@ function checkUpdate(force) {
           updateState.assetFromManifest = false;
           updateState.assetProfileId = null;
           updateState.dmgSha256 = null;
+          updateState.updateMode = 'full';
+          updateState.fullUpdate = null;
           updateState.notes = '';
           updateState.checkedAt = Date.now();
           updateState.status = 'idle';
@@ -22303,13 +22535,16 @@ function normalizeModelQuotaRecord(record) {
   const remainPercent = 100 - usedPercent;
   const rawReset = record.reset_at === undefined ? record.resetAt : record.reset_at;
   const resetSeconds = Number(rawReset);
+  const rawStatus = String(record.status || '').trim();
   const shared = Array.isArray(record.shared_models) ? record.shared_models
     : Array.isArray(record.sharedModels) ? record.sharedModels : [];
   return {
     models: [model, ...shared.map((value) => String(value || '').trim()).filter(Boolean)],
     remainPercent,
     resetAt: Number.isFinite(resetSeconds) && resetSeconds > 0 ? Math.round(resetSeconds * 1000) : 0,
-    status: usedPercent >= 100 ? 'exhausted' : (remainPercent <= MODEL_QUOTA_LOW_PERCENT ? 'low' : 'normal'),
+    status: rawStatus === 'creditUsing'
+      ? 'creditUsing'
+      : (usedPercent >= 100 ? 'exhausted' : (remainPercent <= MODEL_QUOTA_LOW_PERCENT ? 'low' : 'normal')),
   };
 }
 
@@ -22328,21 +22563,39 @@ async function fetchModelQuotaCatalog(token) {
   const apiHost = (typeof apiHostForToken === 'function'
     ? apiHostForToken(token, PROFILE.apiHost)
     : (PROFILE.apiHost || 'https://www.workbuddy.cn')) || 'https://www.workbuddy.cn';
-  const res = await fetch(`${apiHost}/v2/enterprises/personal/models`, {
-    headers: modelQuotaHeaders(token, false, apiHost),
-    signal: AbortSignal.timeout(MODEL_QUOTA_TIMEOUT_MS),
-  });
-  if (!res.ok) {
-    const error = new Error(`模型目录接口 HTTP ${res.status}`);
-    if (res.status === 401 || res.status === 403) error.expired = true;
-    throw error;
+  // 国际版（workbuddy.ai）只认官方客户端使用的 /console/enterprises/.../models，
+  // 旧的 /v2/enterprises/.../models 会返回 404，目录为空会让免费额度行全部消失。
+  // 国内版两条都可用，优先走官方客户端路径，失败再回退旧路径。
+  let lastError = null;
+  for (const catalogPath of ['/console/enterprises/personal/models', '/v2/enterprises/personal/models']) {
+    const res = await fetch(`${apiHost}${catalogPath}`, {
+      headers: modelQuotaHeaders(token, false, apiHost),
+      signal: AbortSignal.timeout(MODEL_QUOTA_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+      const error = new Error(`模型目录接口 HTTP ${res.status}`);
+      if (res.status === 401 || res.status === 403) {
+        error.expired = true;
+        throw error;
+      }
+      lastError = error;
+      continue;
+    }
+    let payload = null;
+    try {
+      payload = await res.json();
+    } catch (_) {
+      lastError = new Error('模型目录接口返回异常');
+      continue;
+    }
+    if (!payload || (payload.code !== undefined && payload.code !== 0)) {
+      lastError = new Error((payload && payload.msg) || '模型目录接口返回异常');
+      continue;
+    }
+    const data = payload.data || payload;
+    return { lines: normalizeModelQuotaLines(data), models: normalizeModelQuotaModels(data) };
   }
-  const payload = await res.json();
-  if (!payload || (payload.code !== undefined && payload.code !== 0)) {
-    throw new Error((payload && payload.msg) || '模型目录接口返回异常');
-  }
-  const data = payload.data || payload;
-  return { lines: normalizeModelQuotaLines(data), models: normalizeModelQuotaModels(data) };
+  throw lastError || new Error('模型目录接口返回异常');
 }
 
 async function loadModelQuotaCatalog(uid, token) {
@@ -22814,9 +23067,14 @@ async function resolveModelQuotaForCurrentAccount() {
   const models = [];
   for (const model of catalog.models) {
     const key = modelQuotaMatchKey(model.id);
-    // 账单可能按目录别名记账（hy4flash-dev），别名同样算到这个模型头上。
-    const keys = [key].concat((model.aliases || []).map(modelQuotaMatchKey).filter(Boolean));
     const line = catalog.lines.find((item) => modelQuotaMatchKey(item.freeId) === key) || null;
+    // 账单与 token 记录可能按目录别名记账（hy4flash-dev），国内免费模型还会记成
+    // `<freeId>-free`（hy4.1-flash 记成 hy4.1-flash-free），这些别名同样算到这个模型头上。
+    const keys = [key].concat((model.aliases || []).map(modelQuotaMatchKey).filter(Boolean));
+    if (line) {
+      const freeAlias = modelQuotaMatchKey(line.freeId + '-free');
+      if (freeAlias && keys.indexOf(freeAlias) === -1) keys.push(freeAlias);
+    }
     const record = line ? pickModelQuotaRecord(records, line.freeId) : null;
     let limit = null;
     for (const item of limits) {
@@ -22898,11 +23156,43 @@ async function resolveModelQuotaForCurrentAccount() {
     if (estimate) estimate = await backfillModelQuotaTokens(estimate, keys, now, tokenTotalsForUid);
     // 0/0 估值不进入本轮有效估值：没有积分也没有 token 额度时对展示没有意义。
     if (estimate && !(Number(estimate.quotaCredit) > 0 || Number(estimate.quotaTokens) > 0)) estimate = null;
+    // 免费行没有 6004 估值时，用官方剩余百分比 + 本周期已用 token/积分反推总额度，
+    // 让悬浮也能看到估算 token 与积分；官方剩余 0% 时按 0 展示剩余。
+    let derivedEstimate = null;
+    if (!estimate && line && record && record.remainPercent !== null && record.remainPercent < 100) {
+      const usedPercent = 100 - Number(record.remainPercent);
+      if (usedPercent > 0) {
+        const resetAt = Number(record.resetAt) > now ? Number(record.resetAt) : 0;
+        const windowStart = resetAt > 0 ? resetAt - MODEL_QUOTA_PERIOD_MS : now - MODEL_QUOTA_PERIOD_MS;
+        if (now > windowStart) {
+          const window = { start: windowStart, end: now };
+          const [creditTotals, tokenTotals] = await Promise.all([totalsFor(window), tokenTotalsForUid(uid, window)]);
+          const usedCredits = modelQuotaSumKeys(creditTotals, keys);
+          const usedTokens = modelQuotaSumKeys(tokenTotals, keys);
+          if (usedCredits > 0 || usedTokens > 0) {
+            derivedEstimate = {
+              quotaCredit: usedCredits > 0 ? usedCredits * 100 / usedPercent : 0,
+              quotaTokens: usedTokens > 0 ? Math.round(usedTokens * 100 / usedPercent) : 0,
+              tokensMetric: MODEL_QUOTA_TOKEN_METRIC,
+              derivedUsed: usedCredits,
+              derivedUsedTokens: usedTokens,
+              derivedResetAt: resetAt,
+            };
+            estimate = derivedEstimate;
+          }
+        }
+      }
+    }
     let estimatePercent = null;
     let estimateUsed = 0;
     let estimateUsedTokens = null;
     let estimateResetAt = 0;
-    if (estimate) {
+    if (derivedEstimate) {
+      estimatePercent = record ? record.remainPercent : null;
+      estimateUsed = derivedEstimate.derivedUsed;
+      estimateUsedTokens = derivedEstimate.derivedUsedTokens;
+      estimateResetAt = derivedEstimate.derivedResetAt;
+    } else if (estimate) {
       let anchor = 0;
       if (ownEstimate) {
         anchor = Number(ownEstimate.resetAt) > 0
@@ -22956,6 +23246,8 @@ async function resolveModelQuotaForCurrentAccount() {
         estimateResetAt = anchor + MODEL_QUOTA_PERIOD_MS;
       }
     }
+    let dayTokens = 0;
+    for (const name of keys) dayTokens += Number(dayTokensByKey.get(name) || 0);
     models.push({
       id: model.id,
       name: model.name,
@@ -22972,7 +23264,7 @@ async function resolveModelQuotaForCurrentAccount() {
       todayCredits: used ? Math.round(used.used * 100) / 100 : 0,
       todayCalls: used ? used.count : 0,
       // 账号当日该模型 token 累加：保留给旧口径与调试，悬浮换算已改用估算 token 额度。
-      dayTokens: Math.round(dayTokensByKey.get(key) || 0),
+      dayTokens: Math.round(dayTokens),
       limitResetAt: limit && Number(limit.resetAt) > 0 ? Number(limit.resetAt) : 0,
       limitReason: limit && Number(limit.reasonCode) ? Number(limit.reasonCode) : 0,
       // 官方行也透传估算绝对值：官方只给百分比，悬浮条的 token 与积分换算要用
@@ -22983,8 +23275,61 @@ async function resolveModelQuotaForCurrentAccount() {
       estimateUsedTokens: estimate && estimateUsedTokens !== null ? estimateUsedTokens : null,
       estimatePercent: estimate ? estimatePercent : null,
       estimateResetAt: estimate ? estimateResetAt : 0,
-      estimateShared: !!(estimate && !ownEstimate),
+      estimateShared: !!(estimate && !ownEstimate && !derivedEstimate),
     });
+  }
+  // 免费额度与积分额度是两份独立额度：免费额度用完后用户会切到同一模型的付费行继续花积分，
+  // 付费行需要带上免费行的重置时间与独立的积分额度估算。免费行也挂同一份积分额度，
+  // 便于宿主把状态标成 creditUsing 时直接切到积分口径展示。
+  const rowsById = new Map();
+  for (const row of models) rowsById.set(modelQuotaMatchKey(row.id), row);
+  for (const row of models) {
+    if (!row.freeId) continue;
+    row.freeResetAt = Number(row.resetAt) > 0 ? Number(row.resetAt) : 0;
+    row.freeRemainPercent = row.remainPercent === null ? null : row.remainPercent;
+    row.freeStatus = row.status || '';
+    const paidKey = modelQuotaMatchKey(row.paidId);
+    const paidRow = paidKey ? rowsById.get(paidKey) : null;
+    let creditSpent = 0;
+    if (paidRow) {
+      const paidKeys = modelQuotaKeysFor(catalog.models, paidRow.id);
+      if (paidKeys.indexOf(modelQuotaMatchKey(paidRow.id)) === -1) paidKeys.push(modelQuotaMatchKey(paidRow.id));
+      const cycleStart = Number(row.resetAt) > now
+        ? Number(row.resetAt) - MODEL_QUOTA_PERIOD_MS
+        : now - MODEL_QUOTA_PERIOD_MS;
+      if (now > cycleStart) {
+        creditSpent = modelQuotaSumKeys(await totalsForUid(uid, { start: cycleStart, end: now }), paidKeys);
+      }
+      if (!(creditSpent > 0)) creditSpent = Number(paidRow.todayCredits) || 0;
+    }
+    const freeExhausted = row.status === 'exhausted'
+      || (row.remainPercent !== null && row.remainPercent <= 0)
+      || (row.limitReason === MODEL_QUOTA_EXHAUST_REASON && Number(row.limitResetAt) > now);
+    // 免费额度耗尽后只要本周期已经花过积分，就切到积分额度口径；
+    // 免费额度还没用完时不因为别的时段花过积分提前切走。
+    row.creditUsing = row.status === 'creditUsing' || (freeExhausted && creditSpent > 0);
+    row.creditSpent = creditSpent;
+    const paidLimited = !!(paidRow && paidRow.limitReason === MODEL_QUOTA_EXHAUST_REASON && Number(paidRow.limitResetAt) > now);
+    const creditPercent = paidLimited
+      ? 0
+      : (paidRow && paidRow.estimatePercent !== null ? paidRow.estimatePercent : null);
+    const credit = {
+      creditPercent,
+      creditQuota: paidRow ? paidRow.estimateQuota : null,
+      creditQuotaTokens: paidRow ? paidRow.estimateQuotaTokens : null,
+      creditUsed: paidRow ? paidRow.estimateUsed : null,
+      creditUsedTokens: paidRow ? paidRow.estimateUsedTokens : null,
+      creditResetAt: paidRow ? paidRow.estimateResetAt : 0,
+      creditShared: !!(paidRow && paidRow.estimateShared),
+    };
+    Object.assign(row, credit);
+    if (!paidRow) continue;
+    paidRow.freePairId = row.freeId;
+    paidRow.freeResetAt = row.freeResetAt;
+    paidRow.freeRemainPercent = row.freeRemainPercent;
+    paidRow.freeStatus = row.freeStatus;
+    paidRow.creditSpent = creditSpent;
+    Object.assign(paidRow, credit);
   }
   // 先能用的，再限流中的，再估得出剩余的，最后按倍率从低到高：关键行不滚动就能看到。
   const rank = (row) => (row.freeId ? 0 : (row.limitResetAt ? 1 : (row.estimatePercent !== null ? 2 : 3)));
@@ -28700,6 +29045,7 @@ function handleApi(req, res) {
         dmgSize: st.dmgSize,
         assetName: st.assetName,
         assetSize: Number(st.dmgSize) || 0,
+        updateMode: st.updateMode === 'runtime' ? 'runtime' : 'full',
         notes: st.notes,
         publishedAt: st.publishedAt || null,
         message: st.message,
@@ -28728,6 +29074,7 @@ function handleApi(req, res) {
       publishedAt: updateState.publishedAt || null,
       assetName: updateState.assetName || null,
       assetSize: Number(updateState.dmgSize) || 0,
+      updateMode: updateState.updateMode === 'runtime' ? 'runtime' : 'full',
       notes: updateState.notes || '',
       downloaded: updateState.downloaded,
       verified: !!updateState.verified,
@@ -29256,6 +29603,7 @@ function handleApi(req, res) {
 
   if (req.method === 'POST' && p === '/api/backup') {
     try {
+      if (typeof syncActiveAuthFile === 'function') syncActiveAuthFile();
       const info = backupCurrent(DATA_DIR, log);
       return json(res, 200, {
         ok: true,
@@ -31008,7 +31356,7 @@ scanAutomationAgentInbox();
 // 启动检查走缓存（checkUpdate(false)）：daemon 被 watchdog 频繁重启时不会重复打 GitHub；
 // 超过 6 小时或用户手动点「检查更新」才会真正请求上游。
 // 便携版同样要检查：旧逻辑用 !IS_PORTABLE_WIN 关掉了整个定时器，便携用户永远
-// 看不到红点，只能靠自己想起来点「检查更新」。安装形态只影响选包（Setup/Portable）。
+// 看不到红点，只能靠自己想起来点「检查更新」。安装形态只影响选包（Setup/Portable/Runtime）。
 try { removeStaleUpdatePartials(UPDATE_DIR); } catch (_) {}
 setTimeout(() => { checkUpdate(false).catch(() => {}); }, 8000);
 updateTimer = setInterval(() => { checkUpdate(false).catch(() => {}); }, UPDATE_CHECK_INTERVAL);

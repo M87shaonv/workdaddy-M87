@@ -6,7 +6,7 @@
 
 - **仓库**：[M87shaonv/workdaddy-M87](https://github.com/M87shaonv/workdaddy-M87)
 - **镜像**：[M87monster/workdaddy-M87](https://gitee.com/M87monster/workdaddy-M87)
-- 当前版本：`5.2.0.19`，`DAEMON_BUILD_ID = release-5.2.0.19-official-space-groups`
+- 当前版本：`5.2.0.20`，`DAEMON_BUILD_ID = release-5.2.0.20-official-space-groups`
 - **产品标识**：WorkDaddy 为 `workbuddy-cn`，WorkDaddy AI 为 `workbuddy-ai`，CodeDaddy CN 为 `codebuddy-cn`，CodeDaddy 为 `codebuddy-intl`
 - **适配客户端**：WorkBuddy、WorkBuddy AI、WorkBuddy Code CN（IDE 1.122.1 / genie 5.1.0）、WorkBuddy Code
 - **支持平台**：Windows 10/11、macOS 11+、Linux amd64 / arm64
@@ -32,13 +32,15 @@
 
 | 平台                  | 安装包                                   |
 | ------------------- | ------------------------------------- |
-| Windows 10/11       | Setup 安装版与 Portable 便携版，4 个产品，共 8 个文件 |
+| Windows 10/11       | Setup 安装版与 Portable 便携版，4 个产品共 8 个文件；另附 4 个 Runtime 轻量更新包供自动更新 |
 | macOS 11+           | dmg，4 个产品，共 4 个文件                     |
 | Linux amd64 / arm64 | deb，仅 GitHub 发布，4 个产品共 8 个文件          |
 
-三平台安装包统一按「产品 + 区域后缀」命名：国内版加 `-CN`，国际版加 `-AI`。Windows 为 `WorkDaddy-CN-*`、`WorkDaddy-AI-*`、`CodeDaddy-CN-*`、`CodeDaddy-AI-*`（每个产品一份 Setup 与一份 Portable），Linux 为 `WorkDaddy-CN_*`、`WorkDaddy-AI_*`、`CodeDaddy-CN_*`、`CodeDaddy-AI_*` 的 `.deb`，macOS 为 `workdaddy-cn-*`、`workdaddy-ai-*`、`codedaddy-cn-*`、`codedaddy-ai-*` 的 `.dmg`；每个产品只有一套文件名，不发布别名副本。三平台共 20 个安装包，加上 `SHA256SUMS.txt` 与 `update-manifest.json`，Release 共 22 个资产。
+三平台安装包统一按「产品 + 区域后缀」命名：国内版加 `-CN`，国际版加 `-AI`。Windows 为 `WorkDaddy-CN-*`、`WorkDaddy-AI-*`、`CodeDaddy-CN-*`、`CodeDaddy-AI-*`（每个产品一份 Setup、一份 Portable 与一份 Runtime），Linux 为 `WorkDaddy-CN_*`、`WorkDaddy-AI_*`、`CodeDaddy-CN_*`、`CodeDaddy-AI_*` 的 `.deb`，macOS 为 `workdaddy-cn-*`、`workdaddy-ai-*`、`codedaddy-cn-*`、`codedaddy-ai-*` 的 `.dmg`；每个产品只有一套文件名，不发布别名副本。三平台共 24 个发布资产，加上 `SHA256SUMS.txt` 与 `update-manifest.json`，Release 共 26 个资产。
 
 每个 Release 附带固定文件名 `update-manifest.json`，按产品、平台与打包方式列出对应的资产名、体积与 SHA-256。客户端更新时优先按清单取包，不再依赖写死的资产名正则：以后产品改名或调整资产命名规则，只需发布端更新清单，支持清单的客户端照常自动更新。历史 Release 没有清单、清单损坏或版本不一致时，回退到产品前缀白名单（大小写不敏感，兼容现行命名与历史命名）；Gitee 镜像的清单按实际镜像文件重新生成。
+
+5.2.0.20 起 Windows 客户端支持轻量运行时更新：清单提供 `runtime` 槽位且本地更新脚本支持时，优先下载体积更小的 Runtime 包，校验后只替换 `scripts` 下的应用运行文件并重启 WorkDaddy 服务，失败会自动回滚并在下次改用 Setup 完整安装包；Runtime 包不包含内置 Node、启动器与安装更新脚本，这些文件不会被轻量更新覆盖，清单未提供 `runtime` 槽位或本地更新脚本不支持时客户端仍走完整安装包。5.2.0.19 及更早版本首次升级到 5.2.0.20 仍会下载完整安装包。
 
 客户端内部按产品前缀白名单（大小写不敏感）同时识别现行命名与历史命名；安装包沿用原产品身份（Windows 同一 AppId 与安装目录、Linux deb 声明 `Conflicts/Replaces/Provides` 旧包名、macOS 覆盖 `/Applications` 下同名应用），直接下载对应产品的包安装即可覆盖旧版并保留数据。`WorkDaddy AI` 与 `CodeDaddy CN` 的资产名未变，旧版客户端可继续自动更新；5.2.0.16 之前的老客户端只认旧名，遇到 `WorkDaddy-CN-*` 或 `CodeDaddy-AI-*` 时应用内检测更新会提示没有适用安装包，从发布页手动下载对应产品的包安装即可完成覆盖升级。
 
@@ -164,7 +166,7 @@ node --test --test-timeout=120000 scripts/test/*.test.js
 
 ```powershell
 powershell -File scripts/build-windows-native.ps1
-powershell -File scripts/build-win-release.ps1 -Version 5.2.0.19
+powershell -File scripts/build-win-release.ps1 -Version 5.2.0.20
 ```
 
 **单产品与其它平台构建**：

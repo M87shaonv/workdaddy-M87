@@ -17,8 +17,8 @@
 // 配额事实（Gitee 社区版，2026-12 官方帮助中心）：
 //   - 单附件上限 100MB
 //   - 单仓库附件总量 1GB，发行版附件计入这部分
-//   - 一个版本的三平台 21 个资产合计约 0.89GB，余量太小，不适合全量镜像
-// 因此默认镜像 Windows 8 个加 macOS 4 个 dmg 再加 SHA256SUMS.txt（约 604MB），
+//   - 一个版本的三平台 24 个资产合计约 0.9GB，余量太小，不适合全量镜像
+// 因此默认镜像 Windows 12 个加 macOS 4 个 dmg 再加说明文件（约 610MB），
 // Linux 的 8 个 deb 默认只在 GitHub 发布；并默认只保留最新一个发行版，
 // 旧版本整条删除，配额与下载入口都不留垃圾。
 //
@@ -40,8 +40,8 @@ const { MANIFEST_ASSET } = require('./update-manifest.js');
 
 const DEFAULT_API = 'https://gitee.com/api/v5';
 const DEFAULT_REPO = 'M87monster/workdaddy-M87';
-// Windows 8 个加 macOS 4 个 dmg 合计约 604MB，落在 900MB 默认预算与 1GB 配额内；
-// 再叠加 Linux 的 8 个 deb 约 0.89GB，余量太小，所以默认不含 Linux。
+// Windows 12 个加 macOS 4 个 dmg 合计约 610MB，落在 900MB 默认预算与 1GB 配额内；
+// 再叠加 Linux 的 8 个 deb 约 0.9GB，余量太小，所以默认不含 Linux。
 const DEFAULT_PLATFORMS = 'windows,macos';
 // Gitee 社区版单仓库附件总量 1GB；留出 100MB 余量给说明文件与统计误差。
 const DEFAULT_MAX_BYTES = 900 * 1024 * 1024;
@@ -65,12 +65,12 @@ function escapeRegExp(text) {
   return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-// 资产名与发布矩阵一一对应：Windows 是 `*-Setup-<ver>.exe` / `*-Portable-<ver>.zip`，
-// Linux 是 `*_<ver>_<arch>.deb`，macOS 是 `*-<ver>.dmg`。
+// 资产名与发布矩阵一一对应：Windows 是 `*-Setup-<ver>.exe` / `*-Portable-<ver>.zip` /
+// `*-Runtime-<ver>.zip`，Linux 是 `*_<ver>_<arch>.deb`，macOS 是 `*-<ver>.dmg`。
 function assetMatchers(version) {
   const escaped = escapeRegExp(version);
   return {
-    windows: new RegExp('-(?:Setup|Portable)-' + escaped + '\\.(?:exe|zip)$', 'i'),
+    windows: new RegExp('-(?:Setup|Portable|Runtime)-' + escaped + '\\.(?:exe|zip)$', 'i'),
     linux: new RegExp('_' + escaped + '_(?:amd64|arm64)\\.deb$', 'i'),
     macos: new RegExp('-' + escaped + '\\.dmg$', 'i'),
   };

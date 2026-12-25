@@ -86,6 +86,16 @@ test('面板随视口自适应：宽度取 min(720px, 100vw - 24px)，按容器�
     '矮视口压缩头部与标签栏留白');
 });
 
+test('版本更新说明超过十行时在卡片内滚动，不把关于页整体拉长', () => {
+  const rule = /\.wbs-update-notes\{([^}]*)\}/.exec(injectSource);
+  assert.ok(rule, '版本更新说明样式必须存在');
+  assert.match(rule[1], /max-height:192px/, '12px 字号与 1.6 行高下最多完整展示 10 行');
+  assert.match(rule[1], /overflow-y:auto/, '超出部分在说明区域内滚动');
+  assert.match(rule[1], /overscroll-behavior:contain/, '滚到底后不带动关于页一起滚');
+  assert.match(rule[1], /scrollbar-width:thin/, '滚动条与面板其余区域一致收细');
+  assert.doesNotMatch(rule[1], /overflow:visible/, '不能再整段平铺');
+});
+
 test('悬浮提示与电脑页正文使用面板统一的 12px 标准字号', () => {
   assert.match(injectSource, /\.wbs-telemetry-tooltip\.wbs-sleep-hint\{[^']*max-width:min\(255px,calc\(100vw - 16px\)\);font-size:12px;line-height:1\.5/,
     '电脑页悬浮提示字号 12px 与面板正文一致');

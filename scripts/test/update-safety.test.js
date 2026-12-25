@@ -277,3 +277,117 @@ test('更新脚本在 %TEMP% 启动，VBS 参数转义并拒绝控制字符且�
   const raw = fs.readFileSync(path.join(root, 'apply-update.vbs'));
   assert.equal(Array.from(raw).some((byte) => byte > 0x7f), false, 'apply-update.vbs 不能包含非 ASCII 字节'); assert.equal((raw.toString('latin1').match(/(?<!\r)\n/g) || []).length, 0, 'apply-update.vbs 必须使用 CRLF');
 });
+
+test('Windows 轻量运行时更新：优先轻量包并在下载/应用失败时回退完整包', () => {
+  const checkBlock = daemon.slice(
+    daemon.indexOf('const runtime = IS_WIN && !IS_PORTABLE_WIN && selectedAsset'),
+    daemon.indexOf("updateDebug('check-result'")
+  );
+  assert.match(checkBlock, /const runtimeBlocked = !!\(runtime && runtimeFallbackBlocked\(latest\)\)/);
+  assert.match(checkBlock, /const useRuntime = !!\(runtime && !runtimeBlocked\)/);
+  assert.match(checkBlock, /updateState\.fullUpdate = useRuntime \? fullUpdate : null/);
+  assert.match(checkBlock, /updateState\.mirrors = useRuntime \? buildRuntimeMirrors\(candidates, selectedCandidate\) : fullMirrors/);
+  const downloadBlock = daemon.slice(
+    daemon.indexOf('function downloadUpdateWindows()'),
+    daemon.indexOf('function downloadUpdateWindowsInternal')
+  );
+  assert.match(downloadBlock, /if \(updateState\.updateMode === 'runtime' && updateState\.fullUpdate\)/);
+  assert.match(downloadBlock, /if \(switchUpdateStateToFull\(\)\) return downloadUpdateWindowsInternal\(\)/);
+  assert.match(daemon, /function normalizeCachedUpdateMode\(cache\)/);
+  assert.match(daemon, /function writeRuntimeFallbackMarker\(version\)/);
+  assert.match(daemon, /function buildRuntimeMirrors\(candidates, selectedCandidate\)/);
+  const applyBlock = daemon.slice(daemon.indexOf('async function applyUpdateWindowsInternal'));
+  assert.match(applyBlock, /const runtimeMode = updateState\.updateMode === 'runtime'/);
+  assert.match(applyBlock, /writeRuntimeFallbackMarker\(updateState\.latest\)/);
+  assert.match(applyBlock, /args\.push\('-RuntimePatch', '-ExpectedVersion', String\(updateState\.latest\)\)/);
+});
+
+test('apply-update.ps1 轻量模式：严格校验条目、备份回滚且不打断 WorkBuddy', () => {
+  const apply = readSource('apply-update.ps1');
+  assert.match(apply, /\[switch\]\$RuntimePatch/);
+  assert.match(apply, /\[string\]\$ExpectedVersion = ''/);
+  assert.match(apply, /if \(\$isRuntimePatch -and \$isSetupPackage\)/);
+  assert.match(apply, /if \(-not \$isRuntimePatch\) \{ Stop-WorkBuddyForUpdate \}/);
+  assert.match(apply, /轻量更新包包含非法路径条目/);
+  assert.match(apply, /segment\.EndsWith\('\.'\) -or \$segment\.EndsWith\(' '\)/, '逐段拒绝尾随点或空格绕过保留名单');
+  assert.match(apply, /轻量更新包不能覆盖内置运行时/);
+  assert.match(apply, /轻量更新包包含保留文件/);
+  assert.ok(apply.includes("^scripts/[^/]+\\.(exe|ps1|cmd|vbs|ico)$"), '顶层脚本与工具 exe 全按保留文件拒绝');
+  assert.match(apply, /if \(\$isRuntimePatch\) \{ \$oldDir = "\$AppDir\.old-runtime" \}/, '轻量备份与完整备份分开存放');
+  assert.match(apply, /\.old-\\d\{14\}\$/, '完整备份清理只认时间戳命名');
+  assert.match(apply, /轻量更新包 profile-id \$sourceProfile 与目标 \$Profile 不一致/);
+  assert.match(apply, /轻量更新包内部 daemon 版本 \$sourceDaemonVersion 与预期版本 \$ExpectedVersion 不一致/);
+  assert.match(apply, /function Rollback-RuntimePatch/);
+  assert.match(apply, /Rollback-RuntimePatch -BackupDir \$oldDir/);
+  assert.match(apply, /created-files\.txt/);
+});
+
+test('轻量更新回退标记与缓存切换：失败后自动改用完整包', (t) => {
+  const dir = temporaryDir(t);
+  const start = daemon.indexOf('function readRuntimeFallbackMarker');
+  const switchAt = daemon.indexOf('function switchUpdateStateToFull');
+  const end = daemon.indexOf('\n// 启动时读取上次成功的更新源', switchAt);
+  assert.ok(start > 0 && switchAt > start && end > switchAt, '回退辅助函数必须可切片');
+  const sandbox = {
+    fs, path, Date, Number, Array, Object, String, WORKDADDY_DIR_WIN: dir, log: () => {},
+    UPDATE_DIR: dir,
+    RUNTIME_FALLBACK_FILE: path.join(dir, 'runtime-fallback.json'),
+    UPDATE_CHECK_CACHE: path.join(dir, 'update-check.json'),
+    DAEMON_VERSION: '5.2.0.20',
+    PROFILE: { id: 'workbuddy-cn' },
+    normalizeAssetSha256: (value) => /^[a-f0-9]{64}$/i.test(String(value || '')) ? String(value).toLowerCase() : null,
+    updateState: { latest: '5.2.0.21', fullUpdate: null, downloaded: true, verified: true, packagePath: 'old.zip', error: 'old' },
+    updateCachePayload: () => ({ ok: true }),
+    semverCompare: S.compareVersions,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(daemon.slice(start, end) + `
+    this.api = { readRuntimeFallbackMarker, runtimeFallbackBlocked, writeRuntimeFallbackMarker, normalizeCachedUpdateMode, applyFullUpdateToState, windowsRuntimePatchSupported, switchUnavailableRuntimeToFull };
+  `, sandbox);
+  const api = sandbox.api;
+  assert.equal(api.runtimeFallbackBlocked('5.2.0.21'), false);
+  assert.equal(api.writeRuntimeFallbackMarker('5.2.0.21'), true);
+  assert.equal(api.runtimeFallbackBlocked('5.2.0.21'), true);
+  assert.equal(api.runtimeFallbackBlocked('5.2.0.22'), false, '不同版本不互相阻断');
+  const sha = 'a'.repeat(64);
+  const cache = {
+    updateMode: 'runtime', latest: '5.2.0.21', assetName: 'WorkDaddy-CN-Runtime-5.2.0.21.zip',
+    fullUpdate: {
+      assetName: 'WorkDaddy-CN-Setup-5.2.0.21.exe', dmgUrl: 'https://github.com/org/repo/releases/download/v5.2.0.21/Setup.exe',
+      dmgSize: 100, assetSha256: sha, assetFromManifest: true, assetProfileId: 'workbuddy-cn',
+    },
+  };
+  const normalized = api.normalizeCachedUpdateMode(cache);
+  assert.equal(normalized.updateMode, 'full');
+  assert.equal(normalized.assetName, 'WorkDaddy-CN-Setup-5.2.0.21.exe');
+  assert.equal(normalized.assetSha256, sha);
+  assert.equal(normalized.fullUpdate, null);
+  assert.equal(api.applyFullUpdateToState(cache.fullUpdate), true);
+  assert.deepEqual([sandbox.updateState.updateMode, sandbox.updateState.packagePath, sandbox.updateState.downloaded], ['full', null, false]);
+  // 重试链路：本地脚本不支持或同版本有失败标记时必须切完整包，不能复用残留 Runtime 包。
+  const runtimeState = () => Object.assign(sandbox.updateState, { updateMode: 'runtime', fullUpdate: cache.fullUpdate, latest: '5.2.0.21', downloaded: true, verified: true, packagePath: 'old.zip' });
+  runtimeState(); assert.equal(api.windowsRuntimePatchSupported(), false, '缺少脚本时不支持轻量');
+  assert.equal(api.switchUnavailableRuntimeToFull('test'), true);
+  assert.deepEqual([sandbox.updateState.updateMode, sandbox.updateState.downloaded], ['full', false]);
+  fs.mkdirSync(path.join(dir, 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'scripts', 'apply-update.ps1'), 'param([switch]$RuntimePatch, [string]$ExpectedVersion)');
+  assert.equal(api.windowsRuntimePatchSupported(), true);
+  runtimeState(); assert.equal(api.switchUnavailableRuntimeToFull('test'), true, '有失败标记时仍切完整包');
+  fs.rmSync(sandbox.RUNTIME_FALLBACK_FILE, { force: true });
+  runtimeState(); assert.equal(api.switchUnavailableRuntimeToFull('test'), false, '无标记且脚本支持时保留轻量包');
+  assert.equal(sandbox.updateState.updateMode, 'runtime');
+});
+
+test('轻量更新包构建与发布流水线校验', () => {
+  const installer = readSource('build-win-installer.ps1');
+  assert.match(installer, /Runtime-\$version\.zip/);
+  assert.match(installer, /scripts\/runtime\/node\/node\.exe/);
+  assert.match(installer, /scripts\/apply-update\.ps1/);
+  assert.match(installer, /scripts\/daemon\.js/);
+  const release = readSource('build-win-release.ps1');
+  assert.match(release, /Runtime-\$\{Version\}\.zip/);
+  const workflow = readSource('..', '.github', 'workflows', 'release-windows.yml');
+  assert.match(workflow, /Runtime-\$version\.zip/);
+  assert.match(workflow, /scripts\/runtime\/node\/node\.exe/);
+  assert.match(workflow, /release\/windows\/\*-Runtime-\*\.zip/);
+});

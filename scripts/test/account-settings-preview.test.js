@@ -11,8 +11,8 @@ const scriptsDir = path.join(__dirname, '..');
 const injectSource = fs.readFileSync(path.join(scriptsDir, 'inject.js'), 'utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
 
 test('导出弹窗：默认迁移导出并提示多设备，切换导出设置时只发偏好并可附带自动化任务', async () => {
-  const start = injectSource.indexOf('function readAccountExportPreferences() {');
-  const end = injectSource.indexOf('// 导入账号：读文件后输入密码', start);
+  const start = injectSource.indexOf('function onExportAccounts() {');
+  const end = injectSource.indexOf('function settingsImportNoteLabel(detail) {', start);
   assert.ok(start > 0 && end > start, '找不到导出弹窗逻辑');
   const calls = { modals: [], api: [], downloads: [], toasts: [] };
   const sandbox = {
@@ -24,7 +24,8 @@ test('导出弹窗：默认迁移导出并提示多设备，切换导出设置�
     maskAccountLabel: (value) => value, maskAccountId: (value) => value, looksOfficiallyMasked: () => false,
     resolveAccountLabel: (account, fallback) => account.nickname || fallback,
     accountDisplayId: (account) => account.phone || account.uid,
-    openSecureTransferModal: (options) => { calls.modals.push(options); },
+    openAccountExportModal: (options) => { calls.modals.push(options); },
+    readAccountExportPreferences: () => ({ language: 'zh', accountMask: false, accountNoteHover: false, growthPlanHover: true, creditDetailHover: true, tokenDetailHover: true }),
     api: (url, init) => {
       calls.api.push({ url, init });
       if (url === '/api/automations') return Promise.resolve({ ok: true, tasks: [{ id: 'task-a' }, { id: 'task-b' }, { id: 'task-builtin', builtinManaged: true }] });
@@ -43,17 +44,7 @@ test('导出弹窗：默认迁移导出并提示多设备，切换导出设置�
   await new Promise((resolve) => setImmediate(resolve));
   const modal = calls.modals[0];
   assert.deepEqual(JSON.parse(JSON.stringify(modal.items)), [{ id: 'uid-a', note: '主号', phone: '13800000001' }]);
-  assert.match(modal.hint, /多设备使用请各自官方登录 不要共用迁移导出/);
-  assert.equal(modal.choices.id, 'scope');
-  assert.deepEqual(Array.from(modal.choices.options, (option) => option.value), ['migration', 'settings']);
-  assert.equal(modal.choices.options[0].badge, '含登录凭据');
-  assert.match(modal.choices.options[0].sub, /不含自动化任务/);
-  assert.equal(modal.choices.options[1].badge, '可多设备导入');
-  assert.deepEqual(Array.from(modal.choices.options[1].tags),
-    ['账号备注', '账号排序', '主账号', '签到自动化', '自动续期', '语言与悬浮偏好', '账号脱敏', '背景外观', '主题外观', '自动化任务']);
-  assert.match(modal.choices.options[1].sub, /不含个性化共享与共享会话池开启/);
-  assert.deepEqual(JSON.parse(JSON.stringify(modal.switches)),
-    [{ id: 'includeAutomations', label: '导出设置附带自动化任务', sub: '含 2 个自动化任务 导入后默认停用', checked: true }]);
+  assert.equal(modal.automationCount, 2, '只统计非内置自建任务');
 
   await modal.onConfirm('pw', ['uid-a'], { scope: 'settings', includeAutomations: true });
   assert.equal(exportCalls()[0].url, '/api/accounts/export');

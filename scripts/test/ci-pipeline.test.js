@@ -24,7 +24,7 @@ test('PR 推送会取消旧运行，master/tag 仍按顺序发布', () => {
 
 test('verify 覆盖语法、构建矩阵、PowerShell 与测试超时', () => {
   assert.match(workflow, /node --check \$file/, '必须逐个检查 tracked JS 语法');
-  assert.match(workflow, /node scripts\/check-build-matrix\.js/, '必须校验四产品/12 资产矩阵');
+  assert.match(workflow, /node scripts\/check-build-matrix\.js/, '必须校验四产品/24 资产矩阵');
   assert.match(workflow, /scripts\/check-powershell\.ps1/, '必须解析发布包内的 .ps1');
   assert.match(workflow, /--test-timeout=\d+/, '单测必须带超时，避免挂起吃掉整个 job');
   assert.match(workflow, /git ls-files -- '\*\.js'/, '必须基于 tracked 文件检查');
@@ -42,9 +42,11 @@ test('PR 会跑一次真实便携包构建并校验内容', () => {
   assert.match(workflow, /scripts\/profile-id\.txt/, '冒烟包必须写入 profile 标记');
 });
 
-test('发布前校验 8 个包与 ZIP 运行时文件', () => {
+test('发布前校验 12 个包与 ZIP 运行时文件', () => {
   assert.match(workflow, /Verify built packages and portable payloads/);
-  assert.match(workflow, /期望 8 个发布资产/);
+  assert.match(workflow, /期望 12 个发布资产/);
+  assert.match(workflow, /\*-Runtime-\*\.zip/, '发布流水线必须上传轻量运行时更新包');
+  assert.match(workflow, /scripts\/runtime\/node\/node\.exe/, '轻量更新包校验必须禁止包含内置 Node');
   assert.doesNotMatch(workflow, /别名与主包哈希不一致/, '不再发布别名副本，不应保留别名哈希校验');
   assert.match(workflow, /\$zips\.Count -ne 4/, '4 个产品各 1 个便携包');
   // 包内根入口已按 fileBase 改名，发布校验里写死 Start-WorkDaddy.cmd 会让
@@ -59,7 +61,7 @@ test('发布前校验 8 个包与 ZIP 运行时文件', () => {
   assert.match(publishZip, /Start-\$base\.cmd/, '必需清单必须按包名前缀推导');
   assert.match(publishZip, /\$profileMapJson[\s\S]*?BUILD_PRODUCTS/, '产品与 fileBase 的映射必须取自 profiles.js');
   assert.match(publishZip, /的 profile-id 是/, 'profile-id 内容必须与包名对应，防止装错产品');
-  assert.match(workflow, /SHA256SUMS\.txt 必须覆盖 20 个三平台安装包/);
+  assert.match(workflow, /SHA256SUMS\.txt 必须覆盖 24 个三平台发布资产/);
 });
 
 test('发布流水线同时构建 Linux 与 macOS 安装包', () => {
@@ -97,7 +99,7 @@ test('macOS DMG 创建对 hdiutil Resource busy 抖动做有限重试', () => {
 
 test('发布后核对 Release 资产数量与名单', () => {
   assert.match(workflow, /Verify published release assets/);
-  assert.match(workflow, /应有 22 个资产（20 包 \+ SHA256SUMS \+ update-manifest\.json）/);
+  assert.match(workflow, /应有 26 个资产（24 包 \+ SHA256SUMS \+ update-manifest\.json）/);
   assert.match(workflow, /update-manifest\.json/);
   assert.match(workflow, /出现未登记资产/);
   assert.match(workflow, /GITHUB_STEP_SUMMARY/, '发布结果要写进 job summary');
@@ -156,7 +158,7 @@ test('测试清单门禁：只有会被 glob 执行的 *.test.js 才入库', () 
   assert.equal(inventory.MAX_TEST_LINES, 400, '单文件测试行数上限固定为 400');
   // 基线数量必须写死：只断言 >0 时，删掉一整个测试文件仍然全绿，
   // 覆盖会静默退化。新增/删除测试文件时同步改这个数字。
-  assert.equal(result.count, 145, '测试文件数量偏离基线：删测试会让覆盖悄悄退化，需同步更新基线与本条断言');
+  assert.equal(result.count, 148, '测试文件数量偏离基线：删测试会让覆盖悄悄退化，需同步更新基线与本条断言');
 
   // .gitignore 必须保留白名单与临时脚本前缀，否则规则随一次提交失效。
   const ignore = read('.gitignore');

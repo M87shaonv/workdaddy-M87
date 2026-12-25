@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 'use strict';
 
-// 构建矩阵守卫：在 CI 和本地构建前确认「四个产品 → 8 个 Windows 发布资产」这条链路
+// 构建矩阵守卫：在 CI 和本地构建前确认「四个产品 → 12 个 Windows 发布资产」这条链路
 // 没有被悄悄改坏。四个产品统一命名：国内版 -CN（WorkDaddy-CN / CodeDaddy-CN），
-// 国际版 -AI（WorkDaddy-AI / CodeDaddy-AI）；Windows Setup/Portable、Linux deb 与
+// 国际版 -AI（WorkDaddy-AI / CodeDaddy-AI）；Windows Setup/Portable/Runtime、Linux deb 与
 // macOS dmg（小写包名）共用同一套后缀，每个产品只发布一套文件，不产出别名副本。
 // 5.2.0.16 之前的旧名字（WorkDaddy / CodeDaddy 与历史小写包名）由 update-service.js
 // 的前缀白名单兼容，客户端无需改名也能选中历史 Release。
@@ -52,7 +52,8 @@ function daemonVersion() {
   return match ? match[1] : null;
 }
 
-// Windows：<资产前缀>-Setup-<版本>.exe / <资产前缀>-Portable-<版本>.zip。
+// Windows：<资产前缀>-Setup-<版本>.exe / <资产前缀>-Portable-<版本>.zip /
+// <资产前缀>-Runtime-<版本>.zip（Windows 轻量运行时更新包）。
 // 前缀是统一后缀的产品名（国内版 -CN、国际版 -AI），每个产品只产出一套，没有别名副本。
 function buildAssetNames(products, version) {
   const names = [];
@@ -60,7 +61,7 @@ function buildAssetNames(products, version) {
     const product = products[id];
     if (!product) continue;
     const prefix = product.assetPrefix;
-    for (const kind of ['Setup', 'Portable']) {
+    for (const kind of ['Setup', 'Portable', 'Runtime']) {
       names.push(`${prefix}-${kind}-${version}.${kind === 'Setup' ? 'exe' : 'zip'}`);
     }
   }
@@ -163,10 +164,10 @@ function checkBuildMatrix(options = {}) {
   const linuxAssets = validVersion ? buildLinuxAssetNames(products, version) : [];
   const macAssets = validVersion ? buildMacAssetNames(products, version) : [];
   const allAssets = [...assets, ...linuxAssets, ...macAssets];
-  if (assets.length && assets.length !== 8) errors.push(`Windows 发布资产必须是 8 个（4 产品 × Setup/Portable，无别名副本），实际 ${assets.length}`);
+  if (assets.length && assets.length !== 12) errors.push(`Windows 发布资产必须是 12 个（4 产品 × Setup/Portable/Runtime，无别名副本），实际 ${assets.length}`);
   if (linuxAssets.length && linuxAssets.length !== 8) errors.push(`Linux 发布资产必须是 8 个（4 产品 × 2 架构），实际 ${linuxAssets.length}`);
   if (macAssets.length && macAssets.length !== 4) errors.push(`macOS 发布资产必须是 4 个，实际 ${macAssets.length}`);
-  if (allAssets.length && allAssets.length !== 20) errors.push(`三平台发布资产必须是 20 个（8 Windows + 8 Linux + 4 macOS），实际 ${allAssets.length}`);
+  if (allAssets.length && allAssets.length !== 24) errors.push(`三平台发布资产必须是 24 个（12 Windows + 8 Linux + 4 macOS），实际 ${allAssets.length}`);
   if (new Set(allAssets).size !== allAssets.length) errors.push('发布资产名重复');
 
   const runtimeFiles = new Set(profiles.BUILD_RUNTIME_FILES || []);
@@ -182,16 +183,16 @@ function checkBuildMatrix(options = {}) {
   const releaseScript = read('scripts/build-win-release.ps1');
   const workflow = read('.github/workflows/release-windows.yml');
   if (!/assetPrefix/.test(installer) || !/AssetPrefix/.test(installer)) {
-    errors.push('build-win-installer.ps1 必须按 assetPrefix 生成 Setup/Portable 资产名');
+    errors.push('build-win-installer.ps1 必须按 assetPrefix 生成 Setup/Portable/Runtime 资产名');
   }
   if (/Copy-Item/.test(installer)) {
     errors.push('build-win-installer.ps1 不能再复制别名副本');
   }
-  if (!/assetPrefix/.test(releaseScript) || !/期望 8 个发布资产/.test(workflow)) {
-    errors.push('发布流程必须校验 8 个安装包（每产品一套 Setup/Portable，无别名副本）');
+  if (!/assetPrefix/.test(releaseScript) || !/期望 12 个发布资产/.test(workflow)) {
+    errors.push('发布流程必须校验 12 个安装包（每产品一套 Setup/Portable/Runtime，无别名副本）');
   }
-  if (!/\*-Setup-\*\.exe/.test(workflow) || !/\*-Portable-\*\.zip/.test(workflow)) {
-    errors.push('发布流程必须按通配符上传全部 Setup/Portable');
+  if (!/\*-Setup-\*\.exe/.test(workflow) || !/\*-Portable-\*\.zip/.test(workflow) || !/\*-Runtime-\*\.zip/.test(workflow)) {
+    errors.push('发布流程必须按通配符上传全部 Setup/Portable/Runtime');
   }
   // macOS/Linux 必须真的进发布流水线，不能只在本地脚本里存在。
   for (const marker of ['build-linux-deb.sh', 'build-mac-dmg.sh', 'ubuntu-latest', 'macos-15-intel']) {

@@ -305,6 +305,20 @@ function wdCompatAllowedExeNames(appNames) {
   return names;
 }
 
+// 显式配置/发现的路径若是 versions/<版本>/<exe>，dirname 只是版本目录；
+// 回到安装根才能枚举 versions/ 找到当前实际安装的实体进程（官方更新会删除旧版本目录）。
+function wdCompatInstallRootForBinary(file) {
+  const pathApi = path.win32;
+  const text = String(file || '').trim();
+  if (!text) return '';
+  const normalized = pathApi.normalize(text);
+  const dir = pathApi.dirname(normalized);
+  if (!/^\d+(?:\.\d+){1,3}$/.test(pathApi.basename(dir))) return dir;
+  const versionsDir = pathApi.dirname(dir);
+  if (pathApi.basename(versionsDir).toLowerCase() !== 'versions') return dir;
+  return pathApi.dirname(versionsDir);
+}
+
 function wdCompatExpandDiscoveredExe(exe, appNames) {
   const pathApi = path.win32;
   // 注册表 DisplayIcon 可能是 "C:\...\WorkBuddy.exe",0 或 C:\...\WorkBuddy.exe,-1，
@@ -319,7 +333,7 @@ function wdCompatExpandDiscoveredExe(exe, appNames) {
   const allowed = wdCompatAllowedExeNames(appNames);
   if (!allowed.has(pathApi.basename(normalized).toLowerCase())) return [];
   return [
-    ...wdCompatVersionedAppCandidates(pathApi.dirname(normalized), appNames),
+    ...wdCompatVersionedAppCandidates(wdCompatInstallRootForBinary(normalized), appNames),
     normalized,
   ];
 }
@@ -364,7 +378,8 @@ function wdCompatWindowsExeCandidates(options = {}) {
   // 只有当前运行的那份掌握账号密文对应的 at-rest 密钥；显式 target 次之。
   candidates.push(...wdCompatDiscoveredWindowsExeCandidates(appNames, { allowDriveScan: !configured }));
   // 真正的 Electron 入口优先于根目录启动桩，避免每次取钥都拉起一个客户端实例。
-  if (configured) candidates.push(...wdCompatVersionedAppCandidates(pathApi.dirname(configured), appNames));
+  // 配置指向已删除的旧版本目录时，回到安装根枚举当前 versions/。
+  if (configured) candidates.push(...wdCompatVersionedAppCandidates(wdCompatInstallRootForBinary(configured), appNames));
   // CodeBuddy cannot expose WorkBuddy's storage binding. Keep both official
   // WorkBuddy binaries available as key providers when importing their
   // encrypted account backups into a CodeBuddy profile.
@@ -3956,6 +3971,7 @@ module.exports = {
   isWbEncryptedEnvelope, // [wd-compat]
   wdCompatExeCandidates, // [wd-compat]
   wdCompatWindowsExeCandidates, // [wd-compat]
+  wdCompatInstallRootForBinary, // [wd-compat]
   wdCompatContainsEncryptedFields, // [wd-compat]
   wdCompatText, // [wd-compat]
   wdCompatAuthToken, // [wd-compat]

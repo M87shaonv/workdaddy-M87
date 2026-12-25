@@ -234,6 +234,20 @@ function conversationUsageTime(message) {
   return 0;
 }
 
+// 真正的完成时间：只认宿主标记完成的字段。旧逻辑回退到 createdAt/timestamp，
+// 会把消息创建时刻当成完成时刻（无 finishTime 的终态轮耗时被算成建消息延迟甚至 0）。
+function conversationUsageFinishTime(message) {
+  if (!message || typeof message !== 'object') return 0;
+  var extra = message.extra && typeof message.extra === 'object' ? message.extra : {};
+  var candidates = [message.finishedAt, message.finishTime, message.completedAt,
+    extra.finishedAt, extra.finishTime, extra.completedAt, message.updatedAt, extra.updatedAt];
+  for (var i = 0; i < candidates.length; i++) {
+    var number = Number(candidates[i]);
+    if (isFinite(number) && number > 0) return number < 1000000000000 ? number * 1000 : number;
+  }
+  return 0;
+}
+
 // 会话用量浮层的偏好。全部默认开启，只有显式存过 '0' 才算关闭；
 // 折叠小窗已移除，每个指标只剩「显示 / 不显示」两种状态。
 var WBS_USAGE_PREFS = {
@@ -252,7 +266,7 @@ var WBS_USAGE_PREFS = {
   quotaPlace: { store: 'wbs-usage-place-quota', type: 'enum', fallback: 'pop', values: ['pop', 'off'] },
   // 打开方式：悬浮掠过展开（默认）或点击展开。
   openMode: { store: 'wbs-usage-open-mode', type: 'enum', fallback: 'hover', values: ['hover', 'click'] },
-  // 胶囊样式：对齐 agy-capsule 的三套配色，另加 DeepSeek 蓝、Kimi 黑与 MiniMax 绯橙，形态统一是 28px 胶囊。
+  // 胶囊样式：对齐 agy-capsule 的三套配色，另加 DeepSeek 蓝、Kimi 黑与 MiniMax 绯橙，形态统一是 16px 胶囊。
   sliderStyle: { store: 'wbs-usage-slider-style', type: 'enum', fallback: 'deepseek', values: ['codex', 'gemini', 'claude', 'deepseek', 'kimi', 'minimax'] },
   // 两条滑条自身显隐：在小窗设置模式里点「隐藏」。
   contextSliderPlace: { store: 'wbs-usage-place-context-slider', type: 'enum', fallback: 'pop', values: ['pop', 'off'] },
@@ -415,6 +429,19 @@ function conversationUsageTimeStart(message) {
   return 0;
 }
 
+// 宿主在回答消息上记录了本轮处理起点（真实用户消息发出时刻）：消息列表只截到一半、
+// 或上下文压缩后用户消息不在当前窗口时，耗时仍能锚到真正的起点并继续走。
+function conversationUsageProcessingStarted(message) {
+  if (!message || typeof message !== 'object') return 0;
+  var extra = message.extra && typeof message.extra === 'object' ? message.extra : {};
+  var candidates = [extra.processingStartedAt, message.processingStartedAt];
+  for (var i = 0; i < candidates.length; i++) {
+    var number = Number(candidates[i]);
+    if (isFinite(number) && number > 0) return number < 1000000000000 ? number * 1000 : number;
+  }
+  return 0;
+}
+
 // 模型实际输出量（思考 + 正文的字符数）：只作「这一拍是否在产出」的判断信号，
 // 不用于估算 Token。工具调用与图片等非输出块不参与，避免工具参数变化被误当成在写字。
 function conversationUsageOutputChars(message) {
@@ -460,6 +487,35 @@ function conversationUsageCompactionDivider(message) {
   if (!isDivider) return false;
   var status = String(extra.compactStatus || (timeline && timeline.status) || '').toLowerCase();
   return status !== 'cancelled';
+}
+
+// 时间线合成消息（压缩分隔符、context-compaction 等）：既不是助手回复也不是用户发言。
+// 宿主在压缩完成后会把这些消息追加到消息数组末尾（甚至排在正在流式的回答之后），
+// 必须从轮次边界与「最后一条回答」判定里剔除，否则 live 秒表会停摆、卡片冻结。
+function conversationUsageSyntheticMessage(message) {
+  if (!message || typeof message !== 'object') return false;
+  var extra = message.extra && typeof message.extra === 'object' ? message.extra : {};
+  var timeline = extra.timelineEvent && typeof extra.timelineEvent === 'object' ? extra.timelineEvent : null;
+  if (extra.isCompactDivider === true || message.isCompactDivider === true) return true;
+  if (timeline && String(timeline.kind || '') === 'context-compaction') return true;
+  return /^timeline:/.test(String(message.id || ''));
+}
+
+// 单条回答是否仍在流式（未落终态）。宿主在上下文压缩续写或工具执行间隙会把消息标成
+// complete:true 但 extra.isRequestTerminal:false：请求仍在跑，不能按终态收起秒表。
+function conversationUsageMessageLive(message) {
+  if (!message || typeof message !== 'object') return false;
+  if (conversationUsageSyntheticMessage(message)) return false;
+  if (conversationUsageRole(message) !== 'assistant') return false;
+  var extra = message.extra && typeof message.extra === 'object' ? message.extra : {};
+  if (message.isCancelled === true || extra.isCancelled === true) return false;
+  var status = extra.status || extra.protocolStatus || message.status || '';
+  status = String(status).toLowerCase().replace(/[\s-]+/g, '_');
+  if (/^(completed|cancelled|canceled|done|failed|error|terminated|stopped|end)$/.test(status)) return false;
+  // 宿主显式给出 isRequestTerminal 时以它为准：false 表示请求未结束（哪怕已出过快照），
+  // true 表示请求已终态（即使 complete 还没翻）。
+  if (Object.prototype.hasOwnProperty.call(extra, 'isRequestTerminal')) return extra.isRequestTerminal !== true;
+  return message.complete !== true && extra.isEnd !== true && message.isEnd !== true;
 }
 
 function conversationUsageMessageText(message) {
@@ -516,7 +572,19 @@ function conversationUsageInternalUser(message) {
         node.isSummary === true || node.isCompactSummary === true ||
         node.isCompacted === true || node.isMeta === true || node.skipRun === true ||
         node.subCompactInternal === true || node.startsNewUserRequest === false ||
+        node.hiddenContinue === true || node.hideUserInput === true ||
         String(node.acpPromptMode || '').toLowerCase() === 'steer') return true;
+  }
+  // 宿主投影到前端消息列表后常把 providerData / _meta 里的内部标记剥掉（只剩 id 与正文），
+  // 压缩摘要与自动续写会因此被当成「真人消息」开出新轮、把耗时起点挪到压缩时刻：
+  // 按 id 前缀（WorkBuddy/CodeDaddy 压缩摘要固定 cmp_ 开头）与正文特征再兜一层。
+  if (/^cmp_/i.test(String(message.id || ''))) return true;
+  var text = conversationUsageMessageText(message);
+  if (text) {
+    if (/<(?:conversation_history_summary|cb_summary|compact-request)\b/i.test(text) ||
+        /<system-reminder[^>]*data-role=["']compact-summary["']/i.test(text) ||
+        /^Please continue with the conversation based on the summarized context\b/i.test(text) ||
+        /^Your task is to write a detailed and structured summary\b/i.test(text)) return true;
   }
   return false;
 }
@@ -609,6 +677,8 @@ function collectConversationUsage(messages, liveHints, timing, requestUsage) {
   function isTerminal(message) {
     var extra = message && message.extra || {};
     if (!message) return false;
+    // 时间线/压缩分隔符是宿主投影的合成消息，不是回答：无论 complete 是什么都不算终态回复。
+    if (conversationUsageSyntheticMessage(message)) return false;
     // 用户手动停止时宿主把 isCancelled 写进 extra，这条 assistant 已经收尾；
     // 旧判定只看 complete/isRequestTerminal/isEnd，漏掉取消态就会让它一直被当成
     // streaming，state.live 永不释放，液面沸腾与机器人光流跟着一直转不平静。
@@ -656,13 +726,14 @@ function collectConversationUsage(messages, liveHints, timing, requestUsage) {
   for (var t = 0; t < source.length; t++) {
     var turnMessage = source[t];
     var turnRole = conversationUsageRole(turnMessage);
-    roleAt.push(turnRole);
-    var turnCompaction = conversationUsageCompactionDivider(turnMessage);
-    if (turnCompaction) {
-      // 压缩分隔符不是回答也不是新轮起点：保留上一事件状态，轮次归属沿用当前轮。
+    // 压缩分隔符、时间线事件是宿主投影的合成消息：既不是回答也不是用户发言，
+    // 不能参与轮次边界与最后一条回答判定（它们常被追加到消息数组末尾）。
+    if (conversationUsageSyntheticMessage(turnMessage)) {
+      roleAt.push('');
       turnAt.push(turnCount);
       continue;
     }
+    roleAt.push(turnRole);
     if (turnRole === 'assistant') {
       turnAt.push(turnCount);
       lastEvent = isTerminal(turnMessage) ? 'assistant-terminal' : 'assistant-live';
@@ -725,17 +796,20 @@ function collectConversationUsage(messages, liveHints, timing, requestUsage) {
   for (var tmsg = 0; tmsg < source.length; tmsg++) {
     if (roleAt[tmsg] !== 'assistant') continue;
     var tm = source[tmsg];
-    if (conversationUsageCompactionDivider(tm) || !isTerminal(tm)) continue;
+    if (conversationUsageSyntheticMessage(tm) || !isTerminal(tm)) continue;
     var tmId = String(tm.id || '');
-    if (/^timeline:/.test(tmId)) continue;
     var tmTurn = ensureUsageTurn(turnAt[tmsg] || 0);
     tmTurn.completed = true;
     tmTurn.lastAssistantIndex = tmsg;
     tmTurn.lastAssistantId = tmId;
-    var tmFinish = conversationUsageTime(tm);
+    var tmFinish = conversationUsageFinishTime(tm);
     if (tmFinish > tmTurn.finishedAt) tmTurn.finishedAt = tmFinish;
     var tmStart = conversationUsageTimeStart(tm);
+    var tmProcessing = conversationUsageProcessingStarted(tm);
+    if (tmProcessing > 0 && (!tmStart || tmProcessing < tmStart)) tmStart = tmProcessing;
     if (tmStart > 0 && (!tmTurn.startedAt || tmStart < tmTurn.startedAt)) tmTurn.startedAt = tmStart;
+    // 用户消息不在当前窗口（或压缩后首条用户消息被折叠掉）时，用回答消息上的处理起点兜底。
+    if (tmProcessing > 0 && (!tmTurn.userStartedAt || tmProcessing < tmTurn.userStartedAt)) tmTurn.userStartedAt = tmProcessing;
   }
   for (var j = 0; j < order.length; j++) {
     var item = byRequest[order[j]];
@@ -762,7 +836,10 @@ function collectConversationUsage(messages, liveHints, timing, requestUsage) {
     var credit = finite(usage.credit);
     var thinking = conversationUsageThinkingTokens(usage);
     var startedAt = conversationUsageTimeStart(message);
-    var finishedAt = conversationUsageTime(message);
+    var processingStarted = conversationUsageProcessingStarted(message);
+    if (processingStarted > 0 && (!startedAt || processingStarted < startedAt)) startedAt = processingStarted;
+    // 完成时间只认真正的完成字段：缺失时宁可留 0 走生成耗时兜底，也不能拿 createdAt 当完成时刻。
+    var finishedAt = conversationUsageFinishTime(message);
     var durationMs = startedAt > 0 && finishedAt > startedAt ? finishedAt - startedAt : 0;
     // CodeBuddy CN 不给 finishedAt，只给 usage.elapsedMs（含工具耗时）。
     // 不补这一段时间，卡片上的「速度 / 耗时」会永远显示 —。
@@ -860,6 +937,7 @@ function collectConversationUsage(messages, liveHints, timing, requestUsage) {
     turn.modelName = modelName;
     if (finishedAt > turn.finishedAt) turn.finishedAt = finishedAt;
     if (startedAt > 0 && (!turn.startedAt || startedAt < turn.startedAt)) turn.startedAt = startedAt;
+    if (processingStarted > 0 && (!turn.userStartedAt || processingStarted < turn.userStartedAt)) turn.userStartedAt = processingStarted;
   }
   // 本轮耗时起点只认真实开启这一轮的用户消息，不再受压缩分隔符影响。
   for (var tc = 0; tc < turns.length; tc++) {
@@ -872,16 +950,22 @@ function collectConversationUsage(messages, liveHints, timing, requestUsage) {
   var lastUserIndex = -1;
   var lastAssistantIndex = -1;
   for (var s = source.length - 1; s >= 0; s--) {
+    var scanMessage = source[s];
+    // 时间线/压缩分隔符是合成消息，不能当「最后一条回答」；压缩摘要/自动续写等内部
+    // user 消息也不是真人新发言，不能当成对话起点（否则压缩后 live 会退化成等待态）。
+    if (conversationUsageSyntheticMessage(scanMessage)) continue;
     if (lastAssistantIndex < 0 && roleAt[s] === 'assistant') lastAssistantIndex = s;
-    if (lastUserIndex < 0 && roleAt[s] === 'user') lastUserIndex = s;
+    else if (lastUserIndex < 0 && roleAt[s] === 'user' && !conversationUsageInternalUser(scanMessage)) lastUserIndex = s;
     if (lastAssistantIndex >= 0 && lastUserIndex >= 0) break;
   }
   // 进行中只做展示，绝不写进 records 与累计，避免半截用量被算两次。
   var live = null;
   if (lastAssistantIndex > lastUserIndex) {
     var liveMessage = source[lastAssistantIndex];
-    var liveId = String(liveMessage && liveMessage.id || '');
-    if (liveMessage && !isTerminal(liveMessage) && !/^timeline:/.test(liveId)) {
+    if (liveMessage && conversationUsageMessageLive(liveMessage)) {
+      var liveStartAt = conversationUsageTimeStart(liveMessage);
+      var liveProcessingAt = conversationUsageProcessingStarted(liveMessage);
+      if (liveProcessingAt > 0 && (!liveStartAt || liveProcessingAt < liveStartAt)) liveStartAt = liveProcessingAt;
       var liveUsage = liveMessage.usage || {};
       var liveExtra = liveMessage.extra || {};
       // 宿主在生成过程中就把当前累计消耗写进 usage.credit（客户端自己也是这么实时显示的），
@@ -955,7 +1039,7 @@ function collectConversationUsage(messages, liveHints, timing, requestUsage) {
         phase: 'streaming',
         // 子智能体运行按父请求 id 挂回本轮，避免流式期间挂到上一轮。
         requestId: liveRequestKey,
-        startedAt: conversationUsageTimeStart(liveMessage),
+        startedAt: liveStartAt,
         tokens: liveTokens,
         apiCalls: liveCalls,
         requestUsage: !!liveRequestNumbers,
@@ -980,7 +1064,7 @@ function collectConversationUsage(messages, liveHints, timing, requestUsage) {
         sessionCredit: sessionCredit,
         sessionCreditKnown: sessionCredit !== null,
         sessionRecordedDurationMs: liveRecorded
-          ? Math.max(0, conversationUsageTime(liveRecorded) - conversationUsageTimeStart(liveRecorded)) : 0,
+          ? Math.max(0, conversationUsageFinishTime(liveRecorded) - conversationUsageTimeStart(liveRecorded)) : 0,
         sessionRecordedGenerationMs: recordedGenerationMs,
         modelId: String(liveExtra.modelId || liveUsage.modelId || liveMessage.modelId || ''),
         modelName: String(liveExtra.modelName || liveUsage.modelName || liveExtra.model || liveMessage.modelName || liveExtra.modelId || ''),
@@ -1032,6 +1116,10 @@ function collectConversationUsage(messages, liveHints, timing, requestUsage) {
       : (lastUserIndex >= 0 ? (turnAt[lastUserIndex] || 0) : 0);
     var liveMessage = live.phase === 'streaming' && lastAssistantIndex >= 0 ? source[lastAssistantIndex] : null;
     var liveTurnStart = turnStartAt(liveTurnIndex);
+    // 真实用户消息不在当前窗口或被压缩折叠时，用回答消息上的处理起点兜底，
+    // 秒表才不会从 0（或消息创建时刻）才开始走。
+    var liveTurnProcessing = conversationUsageProcessingStarted(liveMessage);
+    if (liveTurnProcessing > 0 && (!liveTurnStart || liveTurnProcessing < liveTurnStart)) liveTurnStart = liveTurnProcessing;
     // 与历史轮次同一条口径：起点不得晚于本轮第一条消息。
     if (liveTurnStart > 0 && live.startedAt > 0 && liveTurnStart > live.startedAt) liveTurnStart = live.startedAt;
     liveTurn = {
@@ -4762,7 +4850,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '模型额度': 'Model quota', '剩余 {n}%': 'Remaining {n}%',
     '即将重置': 'Resetting soon', '约 {n} 分钟后重置': 'Resets in about {n} min', '约 {n} 小时后重置': 'Resets in about {n} h',
     '约 {h} 小时 {m} 分后重置': 'Resets in about {h} h {m} min', '约 {n} 天后重置': 'Resets in about {n} d',
-    '免费额度': 'Free allowance', '限时免费': 'Limited-time free', '额度已耗尽': 'Quota used up', '请求受限': 'Rate limited',
+    '免费额度': 'Free allowance', '总额度': 'Total quota', '积分额度': 'Credit quota', '剩余额度': 'Remaining quota', '限时免费': 'Limited-time free', '免费额度耗尽': 'Free allowance used up', '使用积分换取额度': 'Spend credits to continue', '额度已耗尽': 'Quota used up', '请求受限': 'Rate limited',
     '额度充足': 'Quota sufficient', '额度偏低': 'Quota low', '额度紧张': 'Quota critical', '额度未估算': 'Quota not estimated',
     '剩余约 {n} 积分': 'About {n} credits left',
     '约 {m} token': 'About {m} tokens',
@@ -5296,7 +5384,21 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '适用账号': 'Applies to',
     '所有账号': 'All accounts',
     '保持原范围': 'Keep current scope',
-    // —— 导出附带自动化任务与导入设置预览 ——
+    // —— 导出账号弹窗（方案 A）与导出附带自动化任务 ——
+    '包含登录凭据 适合换电脑或重装系统': 'Includes sign-in credentials. For a new PC or reinstall',
+    '多设备请各自官方登录': 'Sign in officially on each device',
+    '不要共用迁移文件 导入后请在旧设备停用': 'Do not share the migration file. Disable these accounts on the old device after importing',
+    '不含登录凭据 可多设备导入 不改变登录状态': 'No sign-in credentials. Can be imported on multiple devices without changing sign-in state',
+    '包含备注 排序 主账号 签到与续期 脱敏及外观偏好 不含共享池开启': 'Includes notes, order, primary account, check in and renewal, masking and appearance preferences. Shared pool enablement is not included',
+    '已选 {n}': 'Selected {n}',
+    '含 {n} 个自建任务 导入后默认停用': '{n} custom task(s) included; imported tasks stay disabled',
+    '密码无法找回 请妥善保存': 'Password cannot be recovered. Save it securely',
+    '设置导出密码': 'Set export password',
+    '加密导出 保存至下载目录': 'Encrypted export saved to Downloads',
+    '导出 ({n})': 'Export ({n})',
+    '请输入导出密码': 'Enter an export password',
+    '隐藏密码': 'Hide password',
+    '显示密码': 'Show password',
     '自动化任务': 'Automation tasks',
     '附带自动化任务': 'Include automation tasks',
     '含 {n} 个自动化任务 导入后默认停用': '{n} automation task(s) included; imported tasks stay disabled',
@@ -6710,7 +6812,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var key = usageRequestKey(message, i);
         var item = conversationUsage.timing[key];
         var fieldStart = conversationUsageTimeStart(message);
-        var fieldDone = conversationUsageTime(message);
+        var fieldDone = conversationUsageFinishTime(message);
         // 重开历史会话时没有内存里的首见时间，用上一条回答的完成时间补齐
         // 本轮起点；否则 done - first 恒为 0，速度与耗时整列空白。
         if (!fieldStart && fieldDone && previousDone && fieldDone > previousDone) {
@@ -7193,11 +7295,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         creditUsing: status === 'creditUsing',
       };
     }
-    function usageModelQuotaRefresh() {
+    function usageModelQuotaRefresh(force) {
       if (modelQuotaOfficial.pending) return;
       var now = Date.now();
+      // 小窗开着时把节流从 30 秒收到 5 秒：花积分切到积分额度后能及时换热值；
+      // 打开小窗、切换模型或当前模型换档时走 force，绕开成功态节流立刻取一次；
+      // 空表/失败后的冷却（retryAt）对 force 同样生效，避免接口不可达时连续打请求。
+      var minGap = (conversationUsage.popover && !conversationUsage.popover.hidden) ? 5000 : 30000;
       if (modelQuotaOfficial.retryAt && now < modelQuotaOfficial.retryAt) return;
-      if (modelQuotaOfficial.at && now - modelQuotaOfficial.at < 30000) return;
+      if (!force && modelQuotaOfficial.at && now - modelQuotaOfficial.at < minGap) return;
       modelQuotaOfficial.pending = true;
       api('/api/model-quota').then(function (result) {
         var models = result && Array.isArray(result.models) ? result.models : [];
@@ -7223,6 +7329,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         // 否则第一次拿到数据会把浮层顶出视口。
         try {
           renderUsagePopoverQuota();
+          // 额度数据回来后同步模型选择器与已展开的模型列表标签：
+          // 免费额度耗尽/转积分后「限时免费 / 免费额度」标签要立刻收掉。
+          if (conversationUsage.modelOfficial) renderUsageModelSelector(conversationUsage.popover, conversationUsage.modelOfficial);
+          if (conversationUsage.modelMenu && !conversationUsage.modelMenu.hidden) renderUsageModelMenu(false);
           applyUsageOverlayBudget(conversationUsage.state);
         } catch (_) {}
       });
@@ -9027,17 +9137,85 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
       return fallback;
     }
+    // 模型当前是否还有免费额度：模型选择列表与小窗模型触发器的「免费额度 / 限时免费」标签
+    // 在免费额度耗尽或已转积分口径后必须收掉，与额度卡绿色角标、悬浮免费条同一口径。
+    // 读 /api/model-quota 的实时数据；查不到额度记录或模型本来没有免费额度时返回 true，不拦原有目录标签。
+    function usageModelFreeQuotaActive(modelId, modelName) {
+      var rows = (typeof modelQuotaOfficial !== 'undefined' && modelQuotaOfficial && modelQuotaOfficial.models) || [];
+      if (!rows.length) return true;
+      var key = function (value) { return String(value || '').toLowerCase().replace(/[^a-z0-9]/g, ''); };
+      var idKey = key(modelId);
+      var nameKey = key(modelName);
+      var entry = null;
+      var i;
+      // 先按模型行 id 与免费行 id 精确命中，再看行上挂的付费配对 id：
+      // 免费行和付费行可能同时挂同一个 paidId，命中顺序不能依赖接口返回的排序。
+      for (i = 0; i < rows.length && !entry; i++) {
+        var row = rows[i];
+        if (!row) continue;
+        if (idKey && (key(row.id) === idKey || key(row.freeId) === idKey)) entry = row;
+      }
+      for (i = 0; i < rows.length && !entry; i++) {
+        var pair = rows[i];
+        if (!pair) continue;
+        if (idKey && (key(pair.paidId) === idKey || key(pair.freePairId) === idKey)) entry = pair;
+      }
+      if (!entry && nameKey) {
+        for (i = 0; i < rows.length; i++) {
+          var byName = rows[i];
+          if (!byName || key(byName.name) !== nameKey) continue;
+          // 同名多行（免费行 + 付费配对行）时优先取带免费额度信息的一行。
+          if (!entry || byName.freeId || byName.freePairId || byName.creditUsing) entry = byName;
+        }
+      }
+      // 付费配对行上的免费额度副本不含免费行的 6004 限流原因：命中付费行时
+      // 按 freePairId 找回同 id 的免费行，免费额度的状态与限流都只以免费行为准。
+      if (entry && !entry.freeId && entry.freePairId) {
+        var pairKey = key(entry.freePairId);
+        for (i = 0; i < rows.length; i++) {
+          var freeRow = rows[i];
+          if (!freeRow || !freeRow.freeId) continue;
+          if (key(freeRow.freeId) === pairKey || key(freeRow.id) === pairKey) { entry = freeRow; break; }
+        }
+      }
+      if (!entry) return true;
+      var hasFree = !!(entry.freeId || entry.freePairId || entry.creditUsing);
+      if (!hasFree) return true;
+      if (entry.creditUsing === true || String(entry.status || '') === 'creditUsing') return false;
+      var status = String(entry.freeStatus || entry.status || '');
+      if (status === 'exhausted' || status === 'creditUsing') return false;
+      var rawPct = entry.freeRemainPercent !== undefined && entry.freeRemainPercent !== null && entry.freeRemainPercent !== ''
+        ? entry.freeRemainPercent
+        : (entry.remainPercent !== undefined && entry.remainPercent !== null && entry.remainPercent !== '' ? entry.remainPercent : null);
+      var pct = rawPct === null ? null : Number(rawPct);
+      if (pct !== null && isFinite(pct) && pct <= 0) return false;
+      if (entry.freeId && Number(entry.limitReason) === 6004 && Number(entry.limitResetAt) > 0) return false;
+      return true;
+    }
     function usageModelInfoLines(item, entry) {
       var source = item || {};
       var row = entry || usageModelCatalogEntry(source.modelId, source.modelName);
       var en = typeof WBS_LANGUAGE === 'string' && WBS_LANGUAGE === 'en';
       var lines = [];
+      var normKey = function (value) {
+        return String(value || '').toLowerCase().replace(/[\s，。；：、,.!?;:'"()（）【】\[\]]+/g, '');
+      };
       var push = function (value) {
         var text = usageModelInfoClean(value);
         if (!text) return;
         var parts = text.split('\n');
         for (var i = 0; i < parts.length; i++) {
-          if (parts[i] && lines.indexOf(parts[i]) < 0) lines.push(parts[i]);
+          var line = parts[i];
+          if (!line) continue;
+          var key = normKey(line);
+          if (!key) continue;
+          var exists = false;
+          for (var j = 0; j < lines.length; j++) {
+            var existing = normKey(lines[j]);
+            if (!existing) continue;
+            if (existing === key || existing.indexOf(key) >= 0 || key.indexOf(existing) >= 0) { exists = true; break; }
+          }
+          if (!exists) lines.push(line);
         }
       };
       var descZh = row && row.descriptionZh || '';
@@ -9050,18 +9228,27 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
       push(en ? (descEn || descZh) : (descZh || descEn));
       var promos = row && Array.isArray(row.promotions) ? row.promotions : [];
-      var promoBefore = lines.length;
+      // 官方活动文案只说明限时活动，计价时段规则（如 DeepSeek 工作日高峰原价、
+      // 非高峰期 5 折）是另一条信息，无论有没有活动都要显示；活动文案已包含
+      // 同一时段规则时不重复。
+      try {
+        var rule = usageDiscountRule(source.modelId, source.modelName);
+        if (rule) {
+          var ruleText = usageModelInfoClean(en ? (rule.infoEn || rule.infoZh) : (rule.infoZh || rule.infoEn));
+          var ruleCovered = false;
+          for (var q = 0; q < promos.length && !ruleCovered; q++) {
+            var promoRow = promos[q] || {};
+            var promoLine = usageModelInfoClean(en ? (promoRow.en || promoRow.zh) : (promoRow.zh || promoRow.en));
+            if (!promoLine) continue;
+            if (/高峰|peak|off[- ]?peak/i.test(ruleText) && /高峰|peak|off[- ]?peak/i.test(promoLine)) ruleCovered = true;
+            else if (/夜间|night/i.test(ruleText) && /夜间|night/i.test(promoLine)) ruleCovered = true;
+          }
+          if (!ruleCovered) push(ruleText);
+        }
+      } catch (_) {}
       for (var p = 0; p < promos.length; p++) {
         var promo = promos[p] || {};
         push(en ? (promo.en || promo.zh) : (promo.zh || promo.en));
-      }
-      // 官方活动文案缺位时（接口只回当前账号命中的活动），用本地已核对的时段规则补一行，
-      // 与官方悬浮说明同一口径，例如 DeepSeek 的工作日高峰原价与非高峰期 5 折。
-      if (lines.length === promoBefore) {
-        try {
-          var rule = usageDiscountRule(source.modelId, source.modelName);
-          if (rule) push(en ? (rule.infoEn || rule.infoZh) : (rule.infoZh || rule.infoEn));
-        } catch (_) {}
       }
       // 目录里没有说明也没有活动文案时，用行内折扣说明或活动标签兜底，悬浮同样有内容。
       if (!lines.length) {
@@ -9219,19 +9406,27 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var rows = [];
       try { rows = usageModelQuotaRows(); } catch (_) { rows = []; }
       var now = Date.now();
-      for (var i = 0; i < rows.length; i++) {
-        var row = rows[i];
-        var keys = [row.id, row.freeId, row.paidId].map(usagePopoverQuotaKey);
-        if (keys.indexOf(key) === -1) continue;
-        var percent = row.percent !== null ? row.percent : row.estimatePercent;
-        if (percent === null && row.limitResetAt > now && row.limitReason !== 6000) percent = 0;
-        if (percent === null) return 'off';
-        if (percent > 50) return 'ok';
-        if (percent >= 10) return 'warn';
-        if (percent > 0) return 'low';
-        return 'out';
+      var match = null;
+      var i;
+      // 先用精确模型 id 与免费行 id 匹配，再看免费行挂的付费配对 id：
+      // 免费行和付费行可能同时挂同一个 paidId，不能让免费行的 0% 盖掉付费行的积分额度。
+      for (i = 0; i < rows.length && !match; i++) {
+        var exact = rows[i];
+        if (usagePopoverQuotaKey(exact.id) === key || (exact.freeId && usagePopoverQuotaKey(exact.freeId) === key)) match = exact;
       }
-      return 'off';
+      for (i = 0; i < rows.length && !match; i++) {
+        var candidate = rows[i];
+        if (candidate.paidId && usagePopoverQuotaKey(candidate.paidId) === key) match = candidate;
+      }
+      if (!match) return 'off';
+      var percent = match.percent !== null ? match.percent : match.estimatePercent;
+      if (match.limitResetAt > now && match.limitReason === 6004) percent = 0;
+      else if (percent === null && match.limitResetAt > now && match.limitReason !== 6000) percent = 0;
+      if (percent === null) return 'off';
+      if (percent > 50) return 'ok';
+      if (percent >= 10) return 'warn';
+      if (percent > 0) return 'low';
+      return 'out';
     }
     function usageModelQuotaLightLabel(kind) {
       if (kind === 'ok') return wbsTranslateString('额度充足', WBS_LANGUAGE);
@@ -10476,7 +10671,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     function usageModuleOrder() {
       // 'live' 已并进机器人图标，不再参与小窗内的模块排序；
       // readUsageOrder 会按白名单把旧版本存下的 'live' 过滤掉。
-      return readUsageOrder(USAGE_MODULE_ORDER_KEY, ['context', 'model', 'quota', 'controls']);
+      // 默认从上到下：上下文窗口与思考强度滑条、上下文占用、模型选择、模型额度。
+      return readUsageOrder(USAGE_MODULE_ORDER_KEY, ['controls', 'context', 'model', 'quota']);
     }
     function usageModuleNodes(name) {
       var popover = conversationUsage.popover;
@@ -10551,7 +10747,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     }
     // 「显示内容」里真正会渲染的小窗模块。全部关掉时小窗没有任何读数，自动收起；
     // 只有用户主动点开图标时才用空态说明告诉他去哪儿加回来。
-    var WBS_USAGE_WINDOW_MODULES = ['context', 'models', 'quota', 'contextSlider', 'thinkingSlider'];
+    var WBS_USAGE_WINDOW_MODULES = ['contextSlider', 'thinkingSlider', 'context', 'models', 'quota'];
     function usageVisibleWindowModules() {
       var visible = [];
       for (var i = 0; i < WBS_USAGE_WINDOW_MODULES.length; i++) {
@@ -11476,6 +11672,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         // 非要点一下模型才更新。这里统一作废缓存、重取消息、整窗重画一次。
         conversationUsage.officialCacheAt = 0;
         conversationUsage.metricsDirty = true;
+        // 打开小窗立刻取一次模型额度：花积分后不能等 30 秒节流才切到积分额度。
+        try { usageModelQuotaRefresh(true); } catch (_) {}
         refreshUsageMessagesFromStore();
         positionUsagePopover();
         renderConversationUsage(conversationUsage.state);
@@ -12647,6 +12845,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (promoLabel === '限时免费') tag = '限时免费';
       else if (promoLabel === '夜间折扣' || discount) tag = '夜间折扣';
       else if (freeRate) tag = '免费额度';
+      // 免费额度耗尽或已转积分口径后，不再挂「限时免费 / 免费额度」这类免费标签；
+      // 夜间折扣是付费折扣，不受影响。
+      if ((tag === '限时免费' || tag === '免费额度') && !usageModelFreeQuotaActive(modelId, modelName)) tag = '';
       if (discount) {
         // 写死钟点而不是倒计时：结束/进入时刻可核对，也不用每秒重算。
         var pctText = discount.ratio ? (Math.round(discount.ratio * 100) + '%') : '';
@@ -14681,6 +14882,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               conversationUsage.modelSwitchAt = Date.now();
               conversationUsage.lastSig = '';
               var switched = usageSwitchModelTo(nextModelId);
+              // 换模型可能从免费档切到积分档：立刻取一次额度，不走 30 秒节流。
+              try { usageModelQuotaRefresh(true); } catch (_) {}
               // 菜单先收起，再按宿主回包节奏补两次重绘，模型名/窗口/强度一起翻新。
               closeUsageModelMenu();
               if (switched) {
@@ -15386,7 +15589,17 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           (official.isThinking ? 1 : 0) + ':' + official.effort
         : '';
       if (!Array.isArray(messages) || !messages.length) return '0|' + officialSig;
+      // 消息数组末尾可能追加时间线/压缩分隔符等合成消息（宿主常把它们排在流式回答之后）：
+      // 判定是否仍在生成必须回看最近一条真实消息，否则分隔符的 complete:true 会让签名
+      // 停止逐秒变化、卡片冻结在压缩前的读数上。
       var last = messages[messages.length - 1] || {};
+      for (var si = messages.length - 1; si >= 0; si--) {
+        var sigCandidate = messages[si] || {};
+        if (conversationUsageSyntheticMessage(sigCandidate)) continue;
+        last = sigCandidate;
+        break;
+      }
+      var lastExtra = last.extra && typeof last.extra === 'object' ? last.extra : {};
       var usage = last.usage || {};
       // 积分/思考/完成时间可能比 token 晚一拍写入同一条消息；不进签名会让
       // 本轮积分、思考强度与耗时停在旧值，直到下一条消息才刷新。
@@ -15394,14 +15607,22 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       // 600ms/1s 的 tick 才会真的重算一次 liveTurn，而不是停在上一帧。
       // 进行中直接看消息本身（末条是用户消息，或末条回答还没终态），不依赖
       // 「上一拍是否已经识别出 live」：否则流式刚开始的那一拍不进签名，
-      // 会话指标要等这一轮结束才动。
+      // 会话指标要等这一轮结束才动。complete:true 但 isRequestTerminal:false
+      // 属于「出了快照、请求还在继续」，同样按进行中处理。
       var lastRole = conversationUsageRole(last);
       var liveActive = !!(conversationUsage.state && conversationUsage.state.live) ||
-        lastRole === 'user' || (lastRole === 'assistant' && last.complete !== true);
+        lastRole === 'user' ||
+        (lastRole === 'assistant' && conversationUsageMessageLive(last));
       var liveTick = liveActive
         ? '|live' + Math.floor(Date.now() / 1000)
         : '';
-      return (conversationUsage.surfaceId || '') + '|' + messages.length + '|' + (last.id || '') + '|' + (last.complete ? 1 : 0) + '|' +
+      // 终态标记/取消态/处理起点都要进签名：宿主在工具执行间隙只翻这些字段而不动
+      // usage，不进签名这一拍就不会重算，live 无法建立或收尾。
+      var lastLiveState = (last.complete === true ? 1 : 0) + ':' +
+        (Object.prototype.hasOwnProperty.call(lastExtra, 'isRequestTerminal') ? (lastExtra.isRequestTerminal === true ? 1 : 0) : '-') + ':' +
+        (last.isCancelled === true || lastExtra.isCancelled === true ? 1 : 0) + ':' +
+        String(lastExtra.status || lastExtra.protocolStatus || last.status || '');
+      return (conversationUsage.surfaceId || '') + '|' + messages.length + '|' + (last.id || '') + '|' + lastLiveState + '|' +
         (usage.total_tokens != null ? usage.total_tokens : (usage.totalTokens != null ? usage.totalTokens : '')) + '|' +
         (usage.inputTokens != null ? usage.inputTokens : '') + '|' +
         (usage.outputTokens != null ? usage.outputTokens : '') + '|' +
@@ -15411,6 +15632,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         (conversationUsageContextTokens(usage) || '') + '|' + (conversationUsageContextLimit(usage) || '') + '|' +
         (last.finishTime != null ? last.finishTime : '') + '|' +
         (conversationUsageTimeStart(last) || '') + '|' + (conversationUsageTime(last) || '') + '|' +
+        (conversationUsageProcessingStarted(last) || '') + '|' +
         (resolveContextLimit() || '') + '|' + officialSig + liveTick;
     }
     // 主对话消息落终态后，只有子智能体 / 团队仍在后台执行才维持动效 live。
@@ -15426,7 +15648,35 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (!view) return null;
       var teamRunning = String(view.teamTaskStatus || '').toLowerCase() === 'running' ||
         view.hasActiveChildAgents === true || view.hasUnsettledTeamRuntime === true;
-      return teamRunning ? { sessionRunning: true } : null;
+      if (!teamRunning) return null;
+      // 宿主会话 store 的团队/子智能体标记会残留：团队收尾后宿主不再回写这三个字段，
+      // 会话已经结束仍报 hasActiveChildAgents / teamTaskStatus=running，只信它们会让
+      // 已经结束的对话一直显示进行中。侧边栏会话记录是宿主落盘的会话状态（官方卡片
+      // 按它显示完成/运行中），记录已是终态时，残留标记再怎么报都不再维持 live。
+      var conversationId = controller.conversationId || view.conversationId ||
+        (conversationUsage.surface && conversationUsage.surface.id) || '';
+      if (usageLiveTerminalStatus(usageLiveConversationStatus(conversationId))) return null;
+      return { sessionRunning: true };
+    }
+    function usageLiveTerminalStatus(status) {
+      return /^(completed|complete|done|stopped|stop|cancelled|canceled|failed|fail|error|terminated|archived|killed|ended|end|success|succeeded)$/
+        .test(String(status || '').trim().toLowerCase());
+    }
+    function usageLiveConversationStatus(conversationId) {
+      var id = String(conversationId || '').trim();
+      if (!id) return '';
+      if (typeof WBS_COMPAT === 'undefined' || !WBS_COMPAT ||
+        typeof WBS_COMPAT.findConversationListRecords !== 'function') return '';
+      if (typeof document === 'undefined' || !document) return '';
+      var records = null;
+      try { records = WBS_COMPAT.findConversationListRecords(document); } catch (_) { return ''; }
+      if (!Array.isArray(records)) return '';
+      for (var i = 0; i < records.length; i++) {
+        var record = records[i];
+        if (!record || String(record.id || '') !== id) continue;
+        return String(record.status || '').trim().toLowerCase();
+      }
+      return '';
     }
     function maybeRenderUsage(messages) {
       conversationUsage.messages = Array.isArray(messages) ? messages : [];
@@ -15436,10 +15686,18 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       // 上一拍在生成、这一拍已落定：最后一次解码步通常刚写进会话 JSONL，
       // 立刻补拉一次请求级用量，别让终态卡片停在上一拍的旧数上等空闲节流。
       var tail = Array.isArray(messages) && messages.length ? messages[messages.length - 1] : null;
+      // 末尾可能是压缩分隔符/时间线事件：回看最近一条真实消息判定是否仍在生成。
+      if (tail) {
+        for (var ti = messages.length - 1; ti >= 0; ti--) {
+          var tailCandidate = messages[ti] || {};
+          if (conversationUsageSyntheticMessage(tailCandidate)) continue;
+          tail = tailCandidate;
+          break;
+        }
+      }
       var tailRole = tail ? conversationUsageRole(tail) : '';
       var tailLive = !!tail && (tailRole === 'user' ||
-        (tailRole === 'assistant' && tail.complete !== true && tail.isEnd !== true &&
-          !(tail.extra && tail.extra.isRequestTerminal === true)));
+        (tailRole === 'assistant' && conversationUsageMessageLive(tail)));
       if (conversationUsage.state && conversationUsage.state.live && !tailLive) {
         conversationUsage.requestUsageForce = true;
       }
@@ -21575,9 +21833,237 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
     }
 
+    // 导出账号弹窗：账号导出专用的极简布局（方案 A）
+    // 顶部胶囊分段切换迁移导出 / 导出设置，选中态 1:1 对齐会话页 .wbs-sess-row
+    // 文案零标点空格分隔；自动化任务开关仅在导出设置态出现；密码必填
+    function accountExportScopeCopy(scope) {
+      return scope === 'settings'
+        ? { l1: '不含登录凭据 可多设备导入 不改变登录状态', l2: '包含备注 排序 主账号 签到与续期 脱敏及外观偏好 不含共享池开启', warn: false }
+        : { l1: '包含登录凭据 适合换电脑或重装系统', l2: '多设备请各自官方登录 不要共用迁移文件 导入后请在旧设备停用', warn: true };
+    }
+    var accountExportEyeSvg = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>';
+    var accountExportEyeOffSvg = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>';
+    function accountExportHtml(options, state) {
+      var items = Array.isArray(options.items) ? options.items : [];
+      var isSettings = state.scope === 'settings';
+      var copy = accountExportScopeCopy(state.scope);
+      var count = 0;
+      var rowsHtml = '';
+      for (var i = 0; i < items.length; i++) {
+        var item = items[i] || {};
+        var id = String(item.id);
+        var on = !!state.selected[id];
+        if (on) count++;
+        rowsHtml += '<label class="wbs-acctx-row">' +
+          '<span class="wbs-acctx-phone">' + esc(item.phone || '') + '</span>' +
+          (item.note ? '<span class="wbs-acctx-note">' + esc(item.note) + '</span>' : '') +
+          '<input class="wbs-acctx-check" type="checkbox" data-acctx-id="' + escAttr(id) + '"' + (on ? ' checked' : '') + '>' +
+        '</label>';
+      }
+      var allOn = items.length > 0 && count === items.length;
+      var l2Html = copy.warn
+        ? '<span class="wbs-acctx-warn">多设备请各自官方登录</span> <span>不要共用迁移文件 导入后请在旧设备停用</span>'
+        : '<span>' + esc(copy.l2) + '</span>';
+      var taskCount = Number(options.automationCount) || 0;
+      var pwTr = function (value) { return wbsTranslateString(value, WBS_LANGUAGE); };
+      return '<div class="wbs-acctx-modal wbs-password-modal" role="dialog" aria-modal="true" aria-labelledby="wbs-acctx-title">' +
+        '<div class="wbs-acctx-head">' +
+          '<div class="wbs-acctx-title" id="wbs-acctx-title">导出账号</div>' +
+          '<button class="wbs-acctx-close" type="button" aria-label="关闭" data-acctx-close="1">' +
+            '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>' +
+          '</button>' +
+        '</div>' +
+        '<div class="wbs-acctx-seg" role="tablist">' +
+          '<button class="wbs-acctx-segbtn' + (isSettings ? '' : ' on') + '" type="button" role="tab" aria-selected="' + (!isSettings ? 'true' : 'false') + '" data-acctx-scope="migration">迁移导出</button>' +
+          '<button class="wbs-acctx-segbtn' + (isSettings ? ' on' : '') + '" type="button" role="tab" aria-selected="' + (isSettings ? 'true' : 'false') + '" data-acctx-scope="settings">导出设置</button>' +
+        '</div>' +
+        '<div class="wbs-acctx-copy">' +
+          '<div class="wbs-acctx-l1" id="wbs-acctx-l1">' + esc(copy.l1) + '</div>' +
+          '<div class="wbs-acctx-l2" id="wbs-acctx-l2">' + l2Html + '</div>' +
+        '</div>' +
+        '<div class="wbs-acctx-section">' +
+          '<div class="wbs-acctx-labelrow">' +
+            '<span class="wbs-acctx-label">选择账号</span>' +
+            '<div class="wbs-acctx-meta"><span id="wbs-acctx-selected">' + pwTr('已选 {n}').replace('{n}', String(count)) + '</span>' +
+              '<label class="wbs-acctx-all"><span>全选</span><input class="wbs-acctx-allcheck" type="checkbox" id="wbs-acctx-allcheck"' + (allOn ? ' checked' : '') + '></label>' +
+            '</div>' +
+          '</div>' +
+          '<div class="wbs-acctx-list">' + rowsHtml + '</div>' +
+        '</div>' +
+        '<div class="wbs-acctx-setting"' + (isSettings ? '' : ' hidden') + ' id="wbs-acctx-setting">' +
+          '<div class="wbs-acctx-settingcopy">' +
+            '<div class="wbs-acctx-settingtitle">附带自动化任务</div>' +
+            '<div class="wbs-acctx-settinginfo">' + (taskCount > 0
+              ? pwTr('含 {n} 个自建任务 导入后默认停用').replace('{n}', String(taskCount))
+              : '本机没有可导出的自动化任务') + '</div>' +
+          '</div>' +
+          '<label class="wbs-switch"><input type="checkbox" id="wbs-acctx-taskswitch"' + (taskCount > 0 ? ' checked' : ' disabled') + '><span class="wbs-switch-slider"></span></label>' +
+        '</div>' +
+        '<div class="wbs-acctx-section">' +
+          '<div class="wbs-acctx-labelrow">' +
+            '<span class="wbs-acctx-label">导出密码</span>' +
+            '<span class="wbs-acctx-meta">密码无法找回 请妥善保存</span>' +
+          '</div>' +
+          '<div class="wbs-acctx-pwwrap">' +
+            '<input class="wbs-acctx-pwinput" id="wbs-acctx-pw" type="' + (state.pwVisible ? 'text' : 'password') + '" autocomplete="new-password" aria-label="密码" placeholder="设置导出密码"' + (state.pwError ? ' data-err="1"' : '') + '>' +
+            '<button class="wbs-acctx-eye" type="button" id="wbs-acctx-eye" aria-label="' + (state.pwVisible ? '隐藏密码' : '显示密码') + '">' +
+              (state.pwVisible ? accountExportEyeOffSvg : accountExportEyeSvg) +
+            '</button>' +
+          '</div>' +
+          '<div class="wbs-acctx-pwerr" id="wbs-acctx-pwerr"' + (state.pwError ? '' : ' hidden') + '>' + esc(state.pwError || '') + '</div>' +
+        '</div>' +
+        '<div class="wbs-acctx-actions">' +
+          '<span class="wbs-acctx-footmeta">加密导出 保存至下载目录</span>' +
+          '<div class="wbs-acctx-btns">' +
+            '<button class="wbs-acctx-btn" type="button" data-acctx-close="1">取消</button>' +
+            '<button class="wbs-acctx-btn primary" type="button" id="wbs-acctx-confirm"' + (count === 0 ? ' disabled' : '') + '>' + pwTr('导出 ({n})').replace('{n}', String(count)) + '</button>' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+    }
+    function openAccountExportModal(options) {
+      options = options || {};
+      var items = Array.isArray(options.items) ? options.items : [];
+      closeSecureTransferModal(panel && panel.querySelector('#wbs-account-export-modal'));
+      var state = { scope: 'migration', selected: {}, pwVisible: false, pwError: '' };
+      for (var i = 0; i < items.length; i++) state.selected[String(items[i].id)] = true;
+      var mask = document.createElement('div');
+      mask.className = 'wbs-modal-mask wbs-modal-mask-panel';
+      mask.id = 'wbs-account-export-modal';
+      mask.innerHTML = accountExportHtml(options, state);
+      (panel || root).appendChild(mask);
+      applyI18n(mask);
+      var confirm = mask.querySelector('#wbs-acctx-confirm');
+      var pwInput = mask.querySelector('#wbs-acctx-pw');
+      var close = function () { closeSecureTransferModal(mask); };
+      var completed = false;
+      function selectedIds() { return Object.keys(state.selected).filter(function (id) { return state.selected[id]; }); }
+      function selectedCount() { return selectedIds().length; }
+      function syncSelection() {
+        var selectedEl = mask.querySelector('#wbs-acctx-selected');
+        var allCheck = mask.querySelector('#wbs-acctx-allcheck');
+        var count = selectedCount();
+        if (selectedEl) selectedEl.textContent = wbsTranslateString('已选 {n}', WBS_LANGUAGE).replace('{n}', String(count));
+        if (allCheck) {
+          allCheck.checked = items.length > 0 && count === items.length;
+          allCheck.indeterminate = count > 0 && count < items.length;
+        }
+        if (confirm) {
+          confirm.disabled = count === 0 || completed;
+          confirm.textContent = wbsTranslateString('导出 ({n})', WBS_LANGUAGE).replace('{n}', String(count));
+        }
+      }
+      function syncScope() {
+        var isSettings = state.scope === 'settings';
+        var copy = accountExportScopeCopy(state.scope);
+        var l1 = mask.querySelector('#wbs-acctx-l1');
+        var l2 = mask.querySelector('#wbs-acctx-l2');
+        var setting = mask.querySelector('#wbs-acctx-setting');
+        if (l1) l1.textContent = copy.l1;
+        if (l2) {
+          if (copy.warn) {
+            l2.innerHTML = '<span class="wbs-acctx-warn">多设备请各自官方登录</span> <span>不要共用迁移文件 导入后请在旧设备停用</span>';
+          } else {
+            l2.innerHTML = '<span>' + esc(copy.l2) + '</span>';
+          }
+        }
+        if (setting) setting.hidden = !isSettings;
+        var segBtns = mask.querySelectorAll('[data-acctx-scope]');
+        for (var s = 0; s < segBtns.length; s++) {
+          var on = segBtns[s].getAttribute('data-acctx-scope') === state.scope;
+          segBtns[s].classList.toggle('on', on);
+          segBtns[s].setAttribute('aria-selected', on ? 'true' : 'false');
+        }
+        applyI18n(mask);
+      }
+      var segBtns = mask.querySelectorAll('[data-acctx-scope]');
+      for (var sb = 0; sb < segBtns.length; sb++) {
+        segBtns[sb].addEventListener('click', function () {
+          state.scope = this.getAttribute('data-acctx-scope');
+          syncScope();
+        });
+      }
+      var checks = mask.querySelectorAll('[data-acctx-id]');
+      for (var c = 0; c < checks.length; c++) {
+        checks[c].addEventListener('change', function () {
+          state.selected[this.getAttribute('data-acctx-id')] = !!this.checked;
+          syncSelection();
+        });
+      }
+      var allCheck = mask.querySelector('#wbs-acctx-allcheck');
+      if (allCheck) allCheck.addEventListener('change', function () {
+        var selectAll = !!this.checked;
+        for (var k = 0; k < items.length; k++) state.selected[String(items[k].id)] = selectAll;
+        var rowChecks = mask.querySelectorAll('[data-acctx-id]');
+        for (var r = 0; r < rowChecks.length; r++) rowChecks[r].checked = selectAll;
+        syncSelection();
+      });
+      var taskSwitch = mask.querySelector('#wbs-acctx-taskswitch');
+      var eyeBtn = mask.querySelector('#wbs-acctx-eye');
+      if (eyeBtn) eyeBtn.addEventListener('click', function () {
+        state.pwVisible = !state.pwVisible;
+        pwInput.type = state.pwVisible ? 'text' : 'password';
+        eyeBtn.innerHTML = state.pwVisible ? accountExportEyeOffSvg : accountExportEyeSvg;
+        eyeBtn.setAttribute('aria-label', state.pwVisible ? '隐藏密码' : '显示密码');
+        applyI18n(eyeBtn);
+        pwInput.focus();
+      });
+      pwInput.addEventListener('input', function () {
+        if (state.pwError) {
+          state.pwError = '';
+          var errEl = mask.querySelector('#wbs-acctx-pwerr');
+          if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
+          pwInput.removeAttribute('data-err');
+        }
+      });
+      pwInput.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Enter') confirm.click();
+        if (ev.key === 'Escape') close();
+      });
+      mask.addEventListener('click', function (ev) { if (ev.target === mask) close(); });
+      var closeBtns = mask.querySelectorAll('[data-acctx-close]');
+      for (var b = 0; b < closeBtns.length; b++) closeBtns[b].addEventListener('click', close);
+      syncSelection();
+      setBuildTimeout(function () { pwInput.focus(); }, 0);
+      confirm.addEventListener('click', function () {
+        if (completed) { close(); return; }
+        var count = selectedCount();
+        if (!count) return;
+        var value = String(pwInput.value || '').trim();
+        if (!value) {
+          state.pwError = '请输入导出密码';
+          var errEl = mask.querySelector('#wbs-acctx-pwerr');
+          if (errEl) { errEl.hidden = false; errEl.textContent = state.pwError; }
+          pwInput.setAttribute('data-err', '1');
+          applyI18n(errEl);
+          pwInput.focus();
+          return;
+        }
+        var errEl = mask.querySelector('#wbs-acctx-pwerr');
+        if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
+        pwInput.removeAttribute('data-err');
+        var extras = {
+          scope: state.scope,
+          includeAutomations: state.scope === 'settings' && !!(taskSwitch && taskSwitch.checked),
+        };
+        completed = true;
+        confirm.disabled = true;
+        confirm.textContent = wbsTranslateString('处理中', WBS_LANGUAGE);
+        Promise.resolve().then(function () {
+          return options.onConfirm(value, selectedIds(), extras);
+        }).then(function () {
+          close();
+        }).catch(function (err) {
+          completed = false;
+          confirm.disabled = false;
+          confirm.textContent = wbsTranslateString('导出 ({n})', WBS_LANGUAGE).replace('{n}', String(selectedCount()));
+          if (errEl) { errEl.hidden = false; errEl.textContent = (err && err.message) || String(err || '导出失败'); applyI18n(errEl); }
+        });
+      });
+    }
+
     // 导出账号：密码必填，daemon 使用随机 salt 加密后触发浏览器下载。
-    // 多选行只展示手机号与备注（先手机号气泡后备注，气泡位置统一），
-    // 与账号页/会话页保持一致；脱敏开启时按账号规则脱敏。
+    // 多选行只展示手机号与备注，与账号页/会话页保持一致；脱敏开启时按账号规则脱敏。
     // 导出设置可选附带本机自建自动化任务，弹窗里显示任务数量。
     function onExportAccounts() {
       var masked = accountMaskOn();
@@ -21594,30 +22080,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       });
       if (!items.length) { toast('没有可导出的账号备份', true, root); return; }
       function openModal(automationCount) {
-        openSecureTransferModal({
-          title: '导出账号',
-          selectionLabel: '选择账号',
+        openAccountExportModal({
           items: items,
-          requirePassword: true,
-          confirmText: '导出',
-          hint: '多设备使用请各自官方登录 不要共用迁移导出',
-          choiceFirst: true,
-          choices: {
-            id: 'scope',
-            label: '导出方式',
-            value: 'migration',
-            layout: 'stack',
-            options: [
-              { value: 'migration', label: '迁移导出', badge: '含登录凭据', badgeTone: 'warn', sub: '换电脑或重装用 导入后请在旧设备停用这些账号 不含自动化任务' },
-              { value: 'settings', label: '导出设置', badge: '可多设备导入', badgeTone: 'safe', sub: '不含登录凭据 导入不会改变登录状态 不含个性化共享与共享会话池开启', tags: ['账号备注', '账号排序', '主账号', '签到自动化', '自动续期', '语言与悬浮偏好', '账号脱敏', '背景外观', '主题外观', '自动化任务'] },
-            ],
-          },
-          switches: [{
-            id: 'includeAutomations',
-            label: '导出设置附带自动化任务',
-            sub: automationCount > 0 ? '含 ' + automationCount + ' 个自动化任务 导入后默认停用' : '本机没有可导出的自动化任务',
-            checked: automationCount > 0,
-          }],
+          automationCount: automationCount,
           onConfirm: function (password, uids, extras) {
             var scope = extras && extras.scope === 'settings' ? 'settings' : 'migration';
             var includeAutomations = scope === 'settings' && !!(extras && extras.includeAutomations);
@@ -33161,25 +33626,101 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var entry = list[i];
         if (!entry || !entry.id) continue;
         var percent = usageModelQuotaNum(entry.remainPercent);
+        var creditUsing = entry.creditUsing === true || String(entry.status || '') === 'creditUsing';
+        var paidCounterpart = !!entry.freePairId && !entry.freeId;
+        var creditPercent = usageModelQuotaNum(entry.creditPercent);
+        var estimatePercent = usageModelQuotaNum(entry.estimatePercent);
+        var estimateQuota = usageModelQuotaNum(entry.estimateQuota);
+        var estimateQuotaTokens = usageModelQuotaNum(entry.estimateQuotaTokens);
+        var estimateUsed = usageModelQuotaNum(entry.estimateUsed);
+        var estimateUsedTokens = usageModelQuotaNum(entry.estimateUsedTokens);
+        var estimateResetAt = usageModelQuotaNum(entry.estimateResetAt) || 0;
+        var limitResetAt = usageModelQuotaNum(entry.limitResetAt) || 0;
+        var limitReason = usageModelQuotaNum(entry.limitReason) || 0;
+        var freeResetAt = usageModelQuotaNum(entry.freeResetAt) || 0;
+        if (creditUsing || paidCounterpart) {
+          // 免费额度与积分额度独立：花积分时改看配对模型反推出来的积分额度；
+          // 还没反推过就留空走估算提示，不再沿用免费额度的 0%，也不假装满额。
+          var creditQuota = usageModelQuotaNum(entry.creditQuota);
+          var creditQuotaTokens = usageModelQuotaNum(entry.creditQuotaTokens);
+          estimatePercent = creditPercent;
+          estimateQuota = creditUsing ? creditQuota : (creditQuota !== null ? creditQuota : estimateQuota);
+          estimateQuotaTokens = creditUsing ? creditQuotaTokens : (creditQuotaTokens !== null ? creditQuotaTokens : estimateQuotaTokens);
+          estimateUsed = usageModelQuotaNum(entry.creditUsed);
+          estimateUsedTokens = usageModelQuotaNum(entry.creditUsedTokens);
+          estimateResetAt = usageModelQuotaNum(entry.creditResetAt) || 0;
+          if (!freeResetAt) freeResetAt = usageModelQuotaNum(entry.resetAt) || 0;
+          if (creditUsing) {
+            // 宿主标记 creditUsing 时不再显示免费额度百分比与免费 6004 限流。
+            percent = null;
+            limitResetAt = 0;
+            limitReason = 0;
+          }
+        }
+        // 悬浮表格要同时列出免费额度与积分额度两份独立额度：免费行自带积分额度估值，
+        // 积分行与 creditUsing 行按配对 freeId 找回免费行的 token 总额估值与官方剩余比例。
+        var hasFreeQuota = !!entry.freeId || !!entry.freePairId || creditUsing;
+        var freeRemainPct = null;
+        var freeTotalTokens = null;
+        if (entry.freeId && !creditUsing) {
+          freeRemainPct = usageModelQuotaNum(entry.remainPercent);
+          if (freeRemainPct === null) freeRemainPct = usageModelQuotaNum(entry.estimatePercent);
+          freeTotalTokens = usageModelQuotaNum(entry.estimateQuotaTokens);
+        } else if (hasFreeQuota) {
+          freeRemainPct = usageModelQuotaNum(entry.freeRemainPercent);
+          var pairFreeKey = usagePopoverQuotaKey(creditUsing ? entry.freeId : entry.freePairId);
+          for (var fi = 0; fi < list.length; fi++) {
+            var pairFree = list[fi];
+            if (pairFree && pairFree.freeId && usagePopoverQuotaKey(pairFree.freeId) === pairFreeKey) {
+              freeTotalTokens = usageModelQuotaNum(pairFree.estimateQuotaTokens);
+              if (freeRemainPct === null) freeRemainPct = usageModelQuotaNum(pairFree.remainPercent);
+              break;
+            }
+          }
+          if (creditUsing && freeRemainPct === null) freeRemainPct = usageModelQuotaNum(entry.remainPercent);
+        }
+        var creditTotalForTip = estimateQuota;
+        var creditTokensForTip = estimateQuotaTokens;
+        var creditPctForTip = estimatePercent !== null ? estimatePercent : (percent !== null ? percent : creditPercent);
+        if (entry.freeId && !creditUsing) {
+          creditTotalForTip = usageModelQuotaNum(entry.creditQuota);
+          creditTokensForTip = usageModelQuotaNum(entry.creditQuotaTokens);
+          creditPctForTip = creditPercent;
+        }
         rows.push({
           id: String(entry.id || ''),
           freeId: String(entry.freeId || ''),
           paidId: String(entry.paidId || ''),
+          freePairId: String(entry.freePairId || ''),
           name: String(entry.name || entry.id),
-          free: !!entry.freeId,
+          free: !!entry.freeId && !creditUsing,
           percent: percent === null ? null : Math.max(0, Math.min(100, Math.floor(percent))),
-          resetAt: usageModelQuotaNum(entry.resetAt) || 0,
+          resetAt: creditUsing ? 0 : (usageModelQuotaNum(entry.resetAt) || 0),
+          freeResetAt: freeResetAt,
           exhausted: percent !== null && percent <= 0,
           rate: usageModelQuotaNum(entry.creditRate),
           today: Math.max(0, usageModelQuotaNum(entry.todayCredits) || 0),
           // 账号当日该模型 token 累加：悬浮换算的比值源，与当前对话无关。
           dayTokens: Math.max(0, usageModelQuotaNum(entry.dayTokens) || 0),
-          limitResetAt: usageModelQuotaNum(entry.limitResetAt) || 0,
-          limitReason: usageModelQuotaNum(entry.limitReason) || 0,
-          estimateQuota: usageModelQuotaNum(entry.estimateQuota),
-          estimateQuotaTokens: usageModelQuotaNum(entry.estimateQuotaTokens),
-          estimatePercent: usageModelQuotaNum(entry.estimatePercent),
-          estimateResetAt: usageModelQuotaNum(entry.estimateResetAt) || 0,
+          limitResetAt: limitResetAt,
+          limitReason: limitReason,
+          estimateQuota: estimateQuota,
+          estimateQuotaTokens: estimateQuotaTokens,
+          estimateUsed: estimateUsed,
+          estimateUsedTokens: estimateUsedTokens,
+          estimatePercent: estimatePercent,
+          estimateResetAt: estimateResetAt,
+          creditUsing: creditUsing,
+          paidCounterpart: paidCounterpart,
+          creditPercent: creditPercent,
+          creditQuota: usageModelQuotaNum(entry.creditQuota),
+          creditQuotaTokens: usageModelQuotaNum(entry.creditQuotaTokens),
+          hasFreeQuota: hasFreeQuota,
+          freeRemainPct: freeRemainPct,
+          freeTotalTokens: freeTotalTokens,
+          creditTotalForTip: creditTotalForTip,
+          creditTokensForTip: creditTokensForTip,
+          creditPctForTip: creditPctForTip,
         });
       }
       return rows;
@@ -33189,12 +33730,80 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // 并落库（token 含子智能体），这里直接按剩余比例乘，不再拿当日 token/积分 比值
     // 反推：比值口径随当天用量浮动，且与额度本身不是同一窗口。没有总额度、没有
     // token 额度或耗尽时不编数字，只给能算的那一半。
+    function usageQuotaHasEstimate(row) {
+      var totalCredit = usageModelQuotaNum(row && row.estimateQuota);
+      var totalTokens = usageModelQuotaNum(row && row.estimateQuotaTokens);
+      return (totalCredit !== null && totalCredit > 0) || (totalTokens !== null && totalTokens > 0);
+    }
+    // 悬浮额度条数据：每条各自给出剩余百分比与剩余 token、剩余积分，缺估值给 null，渲染成短横线 -。
+    // 「免费额度」条只在当前就是免费模型、且免费额度还没结束时显示：
+    // 付费模型（含 creditUsing 与付费配对行）或免费已耗尽（0%、6004 限额、转积分）都隐藏该条。
+    function usageQuotaTableData(row) {
+      if (!row) return null;
+      function num(value) { return usageModelQuotaNum(value); }
+      function remainOf(total, percent) {
+        if (total === null || percent === null) return null;
+        var pct = Math.max(0, Math.min(100, Number(percent)));
+        return Math.round(total * pct / 100 * 100) / 100;
+      }
+      function sum(a, b) {
+        if (a === null && b === null) return null;
+        return Math.round(((a !== null ? a : 0) + (b !== null ? b : 0)) * 100) / 100;
+      }
+      var hasFree = row.hasFreeQuota !== undefined ? !!row.hasFreeQuota : !!(row.free || row.freeId || row.paidCounterpart || row.freePairId);
+      var freeTokens = num(row.freeTotalTokens !== undefined ? row.freeTotalTokens : (row.free ? row.estimateQuotaTokens : null));
+      var freePct = num(row.freeRemainPct !== undefined ? row.freeRemainPct : (row.free ? (row.percent !== null && row.percent !== undefined ? row.percent : row.estimatePercent) : null));
+      var creditTotal = num(row.creditTotalForTip !== undefined ? row.creditTotalForTip : row.estimateQuota);
+      var creditTokens = num(row.creditTokensForTip !== undefined ? row.creditTokensForTip : row.estimateQuotaTokens);
+      var creditPct = num(row.creditPctForTip !== undefined ? row.creditPctForTip : (row.estimatePercent !== null && row.estimatePercent !== undefined ? row.estimatePercent : row.percent));
+      // 免费额度不花积分：积分列的总额与剩余就等于积分额度的总额与剩余，
+      // 积分估值缺失时必须是 null，不能被免费档的 0 积分兜底成 0。
+      // 「免费额度」这一行只在当前就是免费模型、且免费额度还没结束时显示：
+      // 付费模型（含 creditUsing 与付费配对行）或免费已耗尽（0%、6004 限额、转积分）都隐藏该行。
+      var freeEnded = !!(row.creditUsing || row.exhausted
+        || (freePct !== null && freePct <= 0)
+        || (row.limitReason === 6004 && row.limitResetAt > 0));
+      var showFree = !!(row.free && !freeEnded);
+      return {
+        total: { token: sum(freeTokens, creditTokens), credit: creditTotal },
+        free: { token: freeTokens, credit: hasFree ? 0 : null },
+        credit: { token: creditTokens, credit: creditTotal },
+        remain: {
+          token: sum(remainOf(freeTokens, freePct), remainOf(creditTokens, creditPct)),
+          credit: remainOf(creditTotal, creditPct),
+        },
+        showFree: showFree,
+        bars: {
+          free: { percent: freePct, remainToken: remainOf(freeTokens, freePct), remainCredit: hasFree ? 0 : null },
+          credit: { percent: creditPct, remainToken: remainOf(creditTokens, creditPct), remainCredit: remainOf(creditTotal, creditPct) },
+        },
+      };
+    }
+    // 只要实际会渲染的额度条里有任一档真实估值（免费档积分恒为 0 不算）就值得弹额度条，缺的格子写 -。
+    // 免费条被隐藏时不能再用免费档估值判定，否则只剩一条全是短横线的积分条。
+    function usageQuotaTableUsable(data) {
+      if (!data || !data.bars || !data.credit) return false;
+      var bars = [];
+      if (data.showFree !== false && data.bars.free) bars.push(data.bars.free);
+      bars.push(data.bars.credit);
+      for (var i = 0; i < bars.length; i++) {
+        var bar = bars[i];
+        if (!bar) continue;
+        if (bar.percent !== null && bar.percent !== undefined) return true;
+        if (bar.remainToken !== null && bar.remainToken !== undefined) return true;
+        if (bar.remainCredit !== null && bar.remainCredit !== undefined) return true;
+      }
+      return false;
+    }
     function usageQuotaConvertParts(row, percent) {
       var total = usageModelQuotaNum(row && row.estimateQuota);
       // 免费模型账单 credit=0 时额度估值也是 0：照常弹浮层显示「剩余约 0 积分 + token 估算」，
-      // 不再因为总额度为 0 把整个换算吞掉。只有额度缺失(null)、剩余百分比缺失/≤0 才算不出。
-      if (total === null || percent === null || !(percent > 0)) return null;
-      var credit = total * percent / 100;
+      // 不再因为总额度为 0 把整个换算吞掉。剩余 0% 时按 0 换算，不拿总额度冒充剩余。
+      if (total === null || percent === null) return null;
+      // 免费行只有积分 0 而没有 token 额度时不算有估算，不弹「0 积分 + 未知」，交由行内提示说明。
+      if (row && row.free && !usageQuotaHasEstimate(row)) return null;
+      var safePercent = Math.max(0, Math.min(100, percent));
+      var credit = total * safePercent / 100;
       var creditText = wbsTranslateString('剩余约 {n} 积分', WBS_LANGUAGE)
         .replace('{n}', fmtCredits(Math.round(credit * 100) / 100));
       var totalTokens = usageModelQuotaNum(row && row.estimateQuotaTokens);
@@ -33205,7 +33814,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       return {
         credit: creditText,
         token: wbsTranslateString('约 {m} token', WBS_LANGUAGE)
-          .replace('{m}', formatUsageTokens(totalTokens * percent / 100)),
+          .replace('{m}', formatUsageTokens(totalTokens * safePercent / 100)),
       };
     }
     // 额度行三种数据来源，优先级固定：官方百分比、正在生效的限流、按用量反推的额度。
@@ -33228,7 +33837,40 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (row.free && row.resetAt > now) {
         return usageQuotaResetText({ resetAt: row.resetAt }, now);
       }
+      // 花积分（付费配对行或 creditUsing 行）后额度卡只讲积分额度：免费额度已耗尽/不再使用，
+      // 不再把免费额度的刷新倒计时挂在积分额度行上，避免误以为是积分额度重置时刻。
       return '';
+    }
+    // 额度行的模型标识与模型选择同源：当前行优先用官方模型身份（id/名称/选项），
+    // 图标仍走 usageModelRowInfo（与下拉列表、小窗模型触发器同一个函数），
+    // 这样图标样式与模型名在额度卡里和上面选择器完全一致。
+    function usageModelQuotaModelHtml(row) {
+      var modelId = String(row && (row.id || row.freeId) || '');
+      var modelName = String(row && row.name || modelId);
+      var option = null;
+      try {
+        if (row && row.isCurrent && typeof conversationUsage !== 'undefined' && conversationUsage.modelOfficial) {
+          var official = conversationUsage.modelOfficial;
+          if (official.modelId) modelId = String(official.modelId);
+          if (official.modelName) modelName = String(official.modelName);
+          var options = official.modelOptions || [];
+          for (var i = 0; i < options.length; i++) {
+            if (options[i] && String(options[i].id) === modelId) { option = options[i].option || options[i]; break; }
+          }
+        }
+      } catch (_) {}
+      var iconHtml = '';
+      try {
+        if (typeof usageModelRowInfo === 'function') {
+          var info = usageModelRowInfo({ modelId: modelId, modelName: modelName, option: option });
+          if (info && info.icon) iconHtml = info.icon;
+        }
+      } catch (_) {}
+      if (!iconHtml && !modelName) return '';
+      return '<span class="wbs-model-quota-model">' +
+        (iconHtml ? '<span class="wbs-session-usage-model-glyph" aria-hidden="true">' + iconHtml + '</span>' : '') +
+        (modelName ? '<span class="wbs-model-quota-name">' + esc(modelName) + '</span>' : '') +
+        '</span>';
     }
     function usageModelQuotaRowHtml(row, now, rowClass, convert, options) {
       var limited = row.limitResetAt > now;
@@ -33237,25 +33879,54 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var exhausted = row.exhausted;
       var valueText = '';
       var resetText = usageQuotaResetTextForRow(row, now);
-      var resetToHead = !!(options && options.resetToHead);
-      if (row.percent !== null) {
-        valueText = row.exhausted
-          ? wbsTranslateString('额度已耗尽', WBS_LANGUAGE)
-          : wbsTranslateString('剩余 {n}%', WBS_LANGUAGE).replace('{n}', row.percent);
+      // 免费额度用完后还能切付费配对模型花积分：免费口径只提示免费额度耗尽并引导花积分，
+      // 只有积分额度也耗尽（creditPercent 为 0 或付费模型撞到 6004）才显示整体额度已耗尽。
+      var freeCanSpendCredit = !!(row.free && row.paidId && !row.creditUsing && (row.creditPercent === null || row.creditPercent > 0));
+      var freeExhaustedWithCredit = false;
+      if (row.percent !== null && !quotaExhaustedLimit) {
+        if (row.exhausted) {
+          freeExhaustedWithCredit = freeCanSpendCredit;
+          valueText = freeExhaustedWithCredit
+            ? wbsTranslateString('免费额度耗尽', WBS_LANGUAGE)
+            : wbsTranslateString('额度已耗尽', WBS_LANGUAGE);
+        } else {
+          valueText = wbsTranslateString('剩余 {n}%', WBS_LANGUAGE).replace('{n}', row.percent);
+        }
       } else if (limited) {
-        valueText = row.limitReason === 6000
-          ? wbsTranslateString('请求受限', WBS_LANGUAGE)
-          : wbsTranslateString('额度已耗尽', WBS_LANGUAGE);
+        if (row.limitReason === 6000) {
+          valueText = wbsTranslateString('请求受限', WBS_LANGUAGE);
+        } else {
+          barPercent = 0;
+          freeExhaustedWithCredit = freeCanSpendCredit;
+          valueText = freeExhaustedWithCredit
+            ? wbsTranslateString('免费额度耗尽', WBS_LANGUAGE)
+            : wbsTranslateString('额度已耗尽', WBS_LANGUAGE);
+        }
       } else if (row.estimatePercent !== null) {
         barPercent = row.estimatePercent;
         exhausted = row.estimatePercent <= 0;
-        valueText = exhausted
-          ? wbsTranslateString('额度已耗尽', WBS_LANGUAGE)
-          : wbsTranslateString('剩余 {n}%', WBS_LANGUAGE).replace('{n}', row.estimatePercent);
+        if (exhausted) {
+          freeExhaustedWithCredit = freeCanSpendCredit;
+          valueText = freeExhaustedWithCredit
+            ? wbsTranslateString('免费额度耗尽', WBS_LANGUAGE)
+            : wbsTranslateString('额度已耗尽', WBS_LANGUAGE);
+        } else {
+          valueText = wbsTranslateString('剩余 {n}%', WBS_LANGUAGE).replace('{n}', row.estimatePercent);
+        }
+      }
+      // 每个免费额度都应该有估算：估算看 token 或积分总额度任一为正（免费模型积分恒为 0，主要看 token）。
+      // 只有还没用尽、也没在限流的免费行缺少估算时才显示「使用一天后达到限额再估算」；
+      // 免费额度用尽后已回溯估算，一律不再显示一天提示，直接显示免费额度耗尽 / 额度已耗尽。
+      var freeQuotaOut = !!(row.exhausted || quotaExhaustedLimit || (row.estimatePercent !== null && row.estimatePercent <= 0 && row.percent === null));
+      var freeNeedsEstimateHint = !!(row.free && !row.creditUsing && !freeQuotaOut && !limited && !usageQuotaHasEstimate(row));
+      if (freeNeedsEstimateHint) {
+        convert = null;
+        valueText = '';
+        barPercent = null;
       }
       var level = '';
       // 只有官方额度耗尽或 6004 额度耗尽限流才套红；6000 只是请求受限，不是没额度。
-      if (exhausted || (row.percent === null && quotaExhaustedLimit)) {
+      if (exhausted || quotaExhaustedLimit) {
         level = ' is-exhausted';
       } else if (barPercent !== null) {
         // 与模型下拉额度灯同一套阈值：高于 50% 绿，10%–50% 黄，低于 10% 红。
@@ -33271,18 +33942,37 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         convertAttr = ' data-wbs-quota-credit="' + escAttr(convert.credit) + '"';
         if (convert.token) convertAttr += ' data-wbs-quota-token="' + escAttr(convert.token) + '"';
       }
+      // 角标与悬浮免费条共用同一个「免费额度还在」口径：模型列表去掉了免费标签，
+      // 这里也必须同步收掉，不再出现上面已无免费额度、下面还挂着绿色免费角标。
+      var quotaData = usageQuotaTableData(row);
+      var showFreeBadge = !!(quotaData && quotaData.showFree);
+      var tableData = freeNeedsEstimateHint ? null : quotaData;
+      if (usageQuotaTableUsable(tableData)) convertAttr += ' data-wbs-quota-detail="' + escAttr(JSON.stringify(tableData)) + '"';
+      // 两行左右配对：第一行「模型图标与模型名(左) + 免费角标 + 状态(右)」，
+      // 第二行「进度条或引导提示(左) + 重置倒计时(右)」，左右各自贴边、成对排布。
+      var modelHtml = usageModelQuotaModelHtml(row);
+      var hintText = '';
+      if (freeExhaustedWithCredit) {
+        hintText = wbsTranslateString('使用积分换取额度', WBS_LANGUAGE);
+      } else if (freeNeedsEstimateHint || !valueText) {
+        // 免费行无估算、或付费/积分行既无百分比也无反推估值时，统一提示一天后估算。
+        hintText = wbsTranslateString('该模型额度需使用一天后达到限额后估算', WBS_LANGUAGE);
+      }
+      var resetHtml = resetText ? '<span class="wbs-model-quota-reset">' + esc(resetText) + '</span>' : '';
+      var footHtml = '';
+      if (hintText) {
+        footHtml = '<div class="wbs-model-quota-line wbs-model-quota-hint"><span>' + esc(hintText) + '</span>' + resetHtml + '</div>';
+      } else if (barPercent !== null || resetHtml) {
+        footHtml = '<div class="wbs-model-quota-line wbs-model-quota-foot">' +
+          (barPercent !== null && barPercent > 0 ? '<span class="wbs-model-quota-track"><i style="width:' + barPercent + '%"></i></span>' : '<span class="wbs-model-quota-spacer"></span>') +
+          resetHtml + '</div>';
+      }
       return '<div class="wbs-model-quota-row' + level + '"' + convertAttr + '>' +
         '<div class="wbs-model-quota-line">' +
-        '<span class="wbs-model-quota-name">' + esc(row.name) + '</span>' +
-        (row.free ? '<span class="wbs-model-quota-badge">' + esc(wbsTranslateString('免费额度', WBS_LANGUAGE)) + '</span>' : '') +
+        modelHtml +
+        (showFreeBadge ? '<span class="wbs-model-quota-badge">' + esc(wbsTranslateString('免费额度', WBS_LANGUAGE)) + '</span>' : '') +
         (valueText ? '<span class="wbs-model-quota-tail"><b class="wbs-model-quota-value">' + esc(valueText) + '</b></span>' : '') +
-        '</div>' +
-        (valueText
-          ? ((barPercent !== null || (resetText && !resetToHead)) ? '<div class="wbs-model-quota-line wbs-model-quota-foot">' +
-            (barPercent !== null && barPercent > 0 ? '<span class="wbs-model-quota-track"><i style="width:' + barPercent + '%"></i></span>' : '<span class="wbs-model-quota-spacer"></span>') +
-            (resetText && !resetToHead ? '<span class="wbs-model-quota-reset">' + esc(resetText) + '</span>' : '') +
-            '</div>' : '')
-          : '<div class="wbs-model-quota-line wbs-model-quota-hint">' + esc(wbsTranslateString('该模型额度需使用一天后达到限额后估算', WBS_LANGUAGE)) + '</div>') +
+        '</div>' + footHtml +
         '</div>';
     }
     // 小窗额度只放当前模型这一行：其他模型的额度在下拉里用灯和行内读数看，
@@ -33296,20 +33986,63 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       try { rows = usageModelQuotaRows(); } catch (_) { rows = []; }
       if (!rows.length) return [];
       var currentKeys = [];
+      var idKey = '';
       if (official) {
-        currentKeys.push(usagePopoverQuotaKey(official.modelId));
+        idKey = usagePopoverQuotaKey(official.modelId);
+        currentKeys.push(idKey);
         currentKeys.push(usagePopoverQuotaKey(official.modelName));
       }
       currentKeys = currentKeys.filter(function (key) { return !!key; });
-      for (var i = 0; i < rows.length; i++) {
+      if (!currentKeys.length) return [];
+      var hasKey = function (value) {
+        var key = usagePopoverQuotaKey(value);
+        return !!key && currentKeys.indexOf(key) !== -1;
+      };
+      var i;
+      // 先用模型 id 精确命中：免费行与付费配对行同名，免费行 id 归一后又会和
+      // 模型显示名撞键，所以模型 id 必须优先于显示名，当前用付费模型时才能命中付费行。
+      for (i = 0; i < rows.length; i++) {
+        if (idKey && usagePopoverQuotaKey(rows[i].id) === idKey) {
+          rows[i].isCurrent = true;
+          return [rows[i]];
+        }
+      }
+      for (i = 0; i < rows.length; i++) {
+        if (idKey && rows[i].freeId && usagePopoverQuotaKey(rows[i].freeId) === idKey) {
+          rows[i].isCurrent = true;
+          return [rows[i]];
+        }
+      }
+      for (i = 0; i < rows.length; i++) {
         var row = rows[i];
-        var keys = [row.id, row.freeId, row.paidId].map(usagePopoverQuotaKey);
-        for (var k = 0; k < keys.length; k++) {
-          if (keys[k] && currentKeys.indexOf(keys[k]) !== -1) {
-            // 小窗只放当前模型这一行；还没反推过额度的也照样列出，由行内提示说明原因。
-            row.isCurrent = true;
-            return [row];
-          }
+        if (!idKey || !row.paidId || usagePopoverQuotaKey(row.paidId) !== idKey) continue;
+        // 目录里没有独立付费行时，用免费行配对的积分额度顶一行。
+        if (row.creditPercent !== null || row.creditQuota !== null) {
+          var creditRow = {};
+          for (var k in row) creditRow[k] = row[k];
+          creditRow.free = false;
+          creditRow.percent = null;
+          creditRow.resetAt = 0;
+          creditRow.exhausted = false;
+          creditRow.limitResetAt = 0;
+          creditRow.limitReason = 0;
+          creditRow.estimatePercent = row.creditPercent;
+          creditRow.estimateQuota = row.creditQuota;
+          creditRow.estimateQuotaTokens = row.creditQuotaTokens;
+          creditRow.estimateResetAt = 0;
+          creditRow.freeResetAt = row.freeResetAt || row.resetAt || 0;
+          creditRow.freePairId = row.freeId || '';
+          creditRow.isCurrent = true;
+          return [creditRow];
+        }
+        // 小窗只放当前模型这一行；还没反推过额度的也照样列出，由行内提示说明原因。
+        row.isCurrent = true;
+        return [row];
+      }
+      for (i = 0; i < rows.length; i++) {
+        if (hasKey(rows[i].id) || (rows[i].freeId && hasKey(rows[i].freeId))) {
+          rows[i].isCurrent = true;
+          return [rows[i]];
         }
       }
       return [];
@@ -33319,10 +34052,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (!popover) return;
       var section = popover.querySelector('.wbs-session-usage-quota');
       if (!section) return;
-      // 每次重绘都走一次节流的取数，打开小窗最多滞后一个周期。
-      try { usageModelQuotaRefresh(); } catch (_) {}
       var now = Date.now();
       var officialNow = official || conversationUsage.modelOfficial;
+      // 当前模型换了（含宿主侧切到积分档）就绕开节流立刻取一次；否则走节流取数。
+      var quotaOfficialKey = officialNow ? String(officialNow.modelId || '') : '';
+      var modelChanged = conversationUsage.quotaOfficialKey !== quotaOfficialKey;
+      conversationUsage.quotaOfficialKey = quotaOfficialKey;
+      try { usageModelQuotaRefresh(modelChanged); } catch (_) {}
       var rows = [];
       try { rows = usagePopoverQuotaRows(officialNow, now); } catch (_) { rows = []; }
       if (!rows.length) {
@@ -33330,12 +34066,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var snapshot = null;
         try { snapshot = usageModelQuotaSnapshot(); } catch (_) { snapshot = null; }
         if (snapshot) {
+          var snapshotCreditUsing = snapshot.quota.creditUsing === true;
           rows = [{
             name: snapshot.modelName,
-            free: true,
-            percent: snapshot.quota.percent,
+            free: !snapshotCreditUsing,
+            creditUsing: snapshotCreditUsing,
+            percent: snapshotCreditUsing ? null : snapshot.quota.percent,
             resetAt: snapshot.quota.resetAt,
-            exhausted: snapshot.quota.exhausted,
+            freeResetAt: snapshot.quota.resetAt,
+            exhausted: snapshotCreditUsing ? false : snapshot.quota.exhausted,
             limitResetAt: 0,
             limitReason: 0,
             estimatePercent: null,
@@ -33375,18 +34114,17 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         return;
       }
       section.hidden = wbsUsagePlacement('quota') === 'off' && !conversationUsage.configuring;
+      // 重置倒计时进第二行右侧配对，不再单独吊在卡片右上角造成割裂。
       if (headReset) {
-        var headResetText = rows.length ? usageQuotaResetTextForRow(rows[0], now) : '';
-        headReset.textContent = headResetText;
-        headReset.hidden = !headResetText;
+        headReset.textContent = '';
+        headReset.hidden = true;
       }
       if (body) {
         body.innerHTML = rows.map(function (row) {
           // 换算用的剩余百分比与实际进度条同源：官方百分比优先，其次反推百分比。
           var percent = row.percent !== null ? row.percent : (row.estimatePercent !== null ? row.estimatePercent : null);
           var convert = usageQuotaConvertParts(row, percent);
-          // 重置时间已移到卡片右上角，行内进度条独占整行。
-          return usageModelQuotaRowHtml(row, now, row.isCurrent ? 'is-current' : '', convert, { resetToHead: true });
+          return usageModelQuotaRowHtml(row, now, row.isCurrent ? 'is-current' : '', convert);
         }).join('');
         // 行被重绘后旧锚点已脱离文档：按指针当前位置重新命中一次，
         // 还在行上就改挂新行，已经移开就收，提示不会悬在原地。
@@ -33409,15 +34147,46 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       conversationUsage.quotaTip = tip;
       return tip;
     }
-    // 浮层内容只有两个数，且排在一行：数值框里先是剩余积分，后面跟剩余 token。
-    // 百分比小窗里已经看得到，不重复；模型名与免费额度也不进浮层。
+    // 悬浮浮层改成两条额度条：免费额度、积分额度，下方分别显示各自剩余多少 token 与积分。
+    // 积分数值配我们独有的四芒星积分图标 CREDIT_ICON，缺估算写短横线 -，不编数字；
+    // 非免费模型或免费额度已结束时不渲染免费额度条；不铺任何选中高亮背景。
+    function usageQuotaTipBarsHtml(data) {
+      if (!data || !data.bars || !data.bars.free || !data.bars.credit) return '';
+      function pctText(value) {
+        return value === null || value === undefined || !isFinite(Number(value)) ? '-' : Math.round(Number(value)) + '%';
+      }
+      function barWidth(value) {
+        if (value === null || value === undefined || !isFinite(Number(value))) return 0;
+        return Math.max(0, Math.min(100, Number(value)));
+      }
+      function tokenValue(value) {
+        return value === null || value === undefined || !isFinite(Number(value))
+          ? '<span class="wbs-quota-tip-value is-unknown">-</span>'
+          : '<span class="wbs-quota-tip-value"><span>token</span><b>' + esc(formatUsageTokens(Math.round(Number(value)))) + '</b></span>';
+      }
+      function creditValue(value) {
+        if (value === null || value === undefined || !isFinite(Number(value))) return '<span class="wbs-quota-tip-credit is-unknown">-</span>';
+        return '<span class="wbs-quota-tip-credit">' + CREDIT_ICON + '<b>' + esc(fmtCredits(Math.round(Number(value) * 100) / 100)) + '</b></span>';
+      }
+      function bar(key, label, item) {
+        var cls = 'wbs-quota-tip-bar' + (item.percent !== null && item.percent !== undefined && item.percent <= 0 ? ' is-exhausted' : '');
+        return '<div class="' + cls + '" data-bar="' + key + '">' +
+          '<div class="wbs-quota-tip-bar-head"><span>' + esc(wbsTranslateString(label, WBS_LANGUAGE)) + '</span><b>' + esc(pctText(item.percent)) + '</b></div>' +
+          '<div class="wbs-quota-tip-track"><i style="width:' + barWidth(item.percent) + '%"></i></div>' +
+          '<div class="wbs-quota-tip-values">' + tokenValue(item.remainToken) + creditValue(item.remainCredit) + '</div>' +
+          '</div>';
+      }
+      return '<div class="wbs-quota-tip-bars">' +
+        (data.showFree !== false ? bar('free', '免费额度', data.bars.free) : '') +
+        bar('credit', '积分额度', data.bars.credit) +
+        '</div>';
+    }
     function usageQuotaTipHtml(row) {
-      var credit = row.getAttribute('data-wbs-quota-credit') || '';
-      if (!credit) return '';
-      // 浮层固定同时给出剩余积分与剩余 token；缺 token 时写「未知」，不能只剩一个数。
-      var token = row.getAttribute('data-wbs-quota-token') || wbsTranslateString('未知', WBS_LANGUAGE);
-      return '<div class="wbs-credit-tip-value"><i class="credit"></i><b>' + esc(credit) + '</b>' +
-        '<span>' + esc(token) + '</span></div>';
+      var raw = row && row.getAttribute ? row.getAttribute('data-wbs-quota-detail') || '' : '';
+      if (!raw) return '';
+      var data = null;
+      try { data = JSON.parse(raw); } catch (_) { data = null; }
+      return data ? usageQuotaTipBarsHtml(data) : '';
     }
     // 定位与上下文明细网格同一套口径：贴小窗左右外侧，放不下才上下，最后夹回视口。
     // 纵向优先对齐悬浮的额度行；浮层展示在窗外，不盖住小窗本身。
@@ -35242,12 +36011,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // 点左边任意一项就移到右边（收起），点右边就装回左边。进行中提示已经并进
     // 机器人图标（图标的呼吸环与计时就是它在跑），不再单列一项；消息卡的
     // 本轮/会话/模型三块统一跟着「会话指标」开关走，也不再单列。
+    // 顺序与 daddy 小窗默认布局一致：先滑条，再上下文占用、模型选择、模型额度。
     var WBS_USAGE_MODULES = [
+      { key: 'contextSlider', label: '上下文窗口', color: '#6366f1' },
+      { key: 'thinkingSlider', label: '思考强度', color: '#a855f7' },
       { key: 'context', label: '上下文占用', color: '#8b5cf6' },
       { key: 'models', label: '模型选择', color: '#ec4899' },
       { key: 'quota', label: '模型额度', color: '#22c55e' },
-      { key: 'contextSlider', label: '上下文窗口', color: '#6366f1' },
-      { key: 'thinkingSlider', label: '思考强度', color: '#a855f7' },
     ];
     function usageModuleOn(key) {
       return wbsUsagePlacement(key) !== 'off';
@@ -43813,6 +44583,18 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-status-popover button:not([disabled]){cursor:pointer}',
     '.wbs-credit-tip-account{margin:-4px 0 8px;color:var(--wb-color-text-secondary,#666);font-size:12px;line-height:1.5;overflow-wrap:anywhere}',
     '.wbs-credit-tip-value{display:flex;align-items:center;gap:8px;padding:8px 9px;line-height:1.4;border:1px solid var(--wb-border-subtle,rgba(20,24,32,.1));border-radius:8px;background:color-mix(in srgb,var(--wb-bg-secondary,#f6f7f8) 72%,transparent);color:var(--wb-color-text-primary,#1f1f1f)}.wbs-credit-tip-value i.credit{color:var(--wbs-tip-credit)}.wbs-credit-tip-value b{font-size:12px;font-weight:700;line-height:1.4;font-variant-numeric:tabular-nums;white-space:nowrap}.wbs-credit-tip-value span{color:var(--wb-color-text-primary,#1f1f1f);font-size:12px;font-weight:700;line-height:1.4;font-variant-numeric:tabular-nums;white-space:nowrap}.wbs-credit-tip-value+.wbs-daily-manual{margin-top:11px}',
+    '#wbs-usage-quota-tip{width:248px;padding:9px 11px}',
+    '.wbs-quota-tip-bars{display:flex;flex-direction:column;gap:6px}',
+    '.wbs-quota-tip-bar+.wbs-quota-tip-bar{padding-top:7px;border-top:1px solid color-mix(in srgb,var(--wb-border-subtle,rgba(20,24,32,.12)) 50%,transparent)}',
+    '.wbs-quota-tip-bar-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:3px;font-size:12px;line-height:1.4}',
+    '.wbs-quota-tip-bar-head span{color:var(--wb-color-text-secondary,#5f6368);font-weight:500;letter-spacing:.01em;white-space:nowrap}',
+    '.wbs-quota-tip-bar-head b{color:var(--wb-icon-tertiary,#7c818b);font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}',
+    '.wbs-quota-tip-track{height:3px;border-radius:999px;background:color-mix(in srgb,var(--wb-color-text-secondary,#5f6368) 14%,transparent);overflow:hidden}',
+    '.wbs-quota-tip-track i{display:block;height:100%;border-radius:999px;background:var(--wb-button-primary-bg,#4f7cff)}.wbs-quota-tip-bar.is-exhausted .wbs-quota-tip-track i{background:var(--wbs-usage-danger,#d96b62)}',
+    '.wbs-quota-tip-values{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:4px;font-size:12px;line-height:1.4;font-variant-numeric:tabular-nums;white-space:nowrap}',
+    '.wbs-quota-tip-value{display:inline-flex;align-items:center;gap:3px;color:var(--wb-color-text-primary,#1f1f1f)}.wbs-quota-tip-value>span{color:var(--wb-icon-tertiary,#7c818b)}.wbs-quota-tip-value b{font-weight:600}',
+    '.wbs-quota-tip-credit{display:inline-flex;align-items:center;gap:3px;color:var(--wb-color-text-primary,#1f1f1f)}.wbs-quota-tip-credit svg{width:12px;height:12px;flex:0 0 12px;color:var(--wbs-tip-credit,var(--wb-button-primary-bg,#4f7cff))}.wbs-quota-tip-credit b{font-weight:600;color:inherit}',
+    '.wbs-quota-tip-value.is-unknown,.wbs-quota-tip-credit.is-unknown{color:var(--wb-icon-tertiary,#7c818b);font-weight:400}',
     '.wbs-daily-popover-empty,.wbs-daily-refresh-error{margin-top:8px;padding-top:8px;border-top:1px solid var(--wb-border-subtle,rgba(20,24,32,.12));color:var(--wb-icon-secondary,#667085);font-size:12px;line-height:1.55;overflow-wrap:anywhere}.wbs-daily-refresh-error{color:var(--wb-color-text-secondary,#5f6368)}',
     'html.cb-dark .wbs-status-popover,html[data-theme="dark"] .wbs-status-popover,body[data-vscode-theme-name*="dark" i] .wbs-status-popover{background:color-mix(in srgb,var(--wb-bg-popover,#202126) 88%,transparent);border-color:var(--wb-border-subtle,rgba(255,255,255,.14));color:var(--wb-color-text-primary,#f2f3f5);box-shadow:0 14px 38px rgba(0,0,0,.42),inset 0 1px 0 rgba(255,255,255,.08)}',
     ':is(html.cb-dark,html[data-theme="dark"],body[data-vscode-theme-name*="dark" i],body[data-vscode-theme-name*="night" i]) .wbs-status-popover[data-wbs-profile^="codebuddy-"]{color-scheme:dark;--wb-bg-primary:#0a0a0c;--wb-bg-secondary:#131316;--wb-bg-tertiary:#1b1b20;--wb-bg-popover:#131316;--wb-bg-input:#131316;--wb-bg-hover:color-mix(in srgb,#ffffff 7%,transparent);--wb-bg-active:color-mix(in srgb,#ffffff 10%,transparent);--wb-border-subtle:#202025;--wb-border-default:color-mix(in srgb,#ffffff 13%,transparent);--wb-border-hover:color-mix(in srgb,#ffffff 22%,transparent);--wb-border-strong:#2c2c33;--wb-color-text-primary:#e6e6e9;--wb-color-text-secondary:rgba(230,230,233,.72);--wb-color-text-tertiary:rgba(230,230,233,.55);--wb-icon-secondary:rgba(230,230,233,.72);--wb-icon-tertiary:rgba(230,230,233,.55);--wb-button-primary-bg:rgba(255,255,255,.92);--wb-button-primary-fg:#0a0a0c;--wb-button-primary-bg-hover:rgba(255,255,255,.8);--wb-button-primary-bg-disabled:rgba(230,230,233,.18);--wb-button-primary-fg-disabled:rgba(230,230,233,.42)}',
@@ -44180,22 +44962,21 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-session-usage-model-name{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
     // 小窗模型额度：行结构用 .wbs-model-quota-row，浮层里只留名称、
     // 免费标记、剩余百分比或额度已耗尽、重置时间与未反推模型的提示行。
-    '.wbs-session-usage-quota{display:flex;flex-direction:column;gap:6px;margin-top:8px;padding:8px 10px;border:1px solid var(--wbs-usage-border-subtle);border-radius:var(--wbs-usage-radius-inner);background:var(--wbs-usage-surface-raised)}',
+    '.wbs-session-usage-quota{display:flex;flex-direction:column;gap:4px;margin-top:6px;padding:7px 9px;border:1px solid var(--wbs-usage-border-subtle);border-radius:var(--wbs-usage-radius-inner);background:var(--wbs-usage-surface-raised)}',
     '.wbs-session-usage-popover .wbs-session-usage-quota[hidden]{display:none}',
     '.wbs-session-usage-quota-head{display:flex;align-items:baseline;gap:8px;min-width:0}',
-    '.wbs-session-usage-quota-reset{margin-left:auto;flex:0 0 auto;font-size:11px;color:var(--wbs-usage-text-tertiary);white-space:nowrap;font-variant-numeric:tabular-nums}',
+    '.wbs-session-usage-quota-reset{margin-left:auto;flex:0 0 auto;font-size:10px;color:var(--wbs-usage-text-tertiary);white-space:nowrap;font-variant-numeric:tabular-nums}',
     '.wbs-session-usage-quota-reset[hidden]{display:none}',
     '.wbs-session-usage-quota-body{display:flex;flex-direction:column;min-width:0}',
-    '.wbs-session-usage-quota-body .wbs-model-quota-row{padding:5px 0}',
-    '.wbs-session-usage-quota-body .wbs-model-quota-row.is-current .wbs-model-quota-name{color:var(--wbs-usage-accent)}',
+    '.wbs-session-usage-quota-body .wbs-model-quota-row{padding:4px 0}',
     // 行结构沿用旧模型页，那边的文字色假设浅色底；小窗表面跟随宿主深浅，
-    // 名称与说明必须换成小窗自己的文字色，否则深色宿主上是深字压深底。
-    '.wbs-session-usage-quota-body .wbs-model-quota-name{color:var(--wbs-usage-text)}',
+    // 说明与重置时间必须换成小窗自己的文字色，否则深色宿主上是深字压深底。
     '.wbs-session-usage-quota-body .wbs-model-quota-reset{color:var(--wbs-usage-text-tertiary)}',
     '.wbs-session-usage-quota-body .wbs-model-quota-hint{color:var(--wbs-usage-text-secondary,var(--wb-color-text-secondary,#666))}',
     '.wbs-session-usage-quota-body .wbs-model-quota-track{background:var(--wbs-usage-track,color-mix(in srgb,var(--wbs-usage-text) 10%,transparent))}',
     // 高度不够时只留当前模型与数值：进度条与重置时间收起，浮层不出现滚动条。
     '.wbs-session-usage-quota.is-compact .wbs-model-quota-foot{display:none}',
+    '.wbs-session-usage-quota.is-compact .wbs-model-quota-hint{display:none}',
     '.wbs-session-usage-quota.is-compact .wbs-session-usage-quota-reset{display:none}',
     '.wbs-session-usage-quota.is-compact .wbs-model-quota-row:nth-child(n+2){display:none}',
     // 小窗宽度可拖到 160px：浮层自己当容器查询的容器，内容按实际宽度逐级收口。
@@ -44988,29 +45769,37 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '@media(max-width:420px){.wbs-sess-filters>.wbs-sess-filter-row{flex:1 1 100%}.wbs-sess-filters .wbs-sess-select{max-width:none;width:100%}}',
     '.wbs-sess-batch-count{font-size:12px;color:var(--wb-icon-tertiary,#999);white-space:nowrap}',
     // 模型额度：行结构只在小窗里用（daddy 小窗浮层的额度块），模型页不再有额度块。
-    '.wbs-model-quota-row{display:flex;flex-direction:column;gap:6px;padding:5px 0;border-top:1px solid color-mix(in srgb,var(--wb-border-default,#e5e5e5) 55%,transparent)}',
+    '.wbs-model-quota-row{display:flex;flex-direction:column;gap:4px;padding:4px 0;border-top:1px solid color-mix(in srgb,var(--wb-border-default,#e5e5e5) 45%,transparent)}',
     '.wbs-model-quota-row:first-child{padding-top:0;border-top:0}',
-    '.wbs-model-quota-line{display:flex;align-items:center;gap:8px;min-width:0}',
-    '.wbs-model-quota-name{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;font-weight:650;color:var(--wb-color-text-primary,#1f1f1f)}',
+    '.wbs-model-quota-line{display:flex;align-items:center;gap:6px;min-width:0}',
     // 额度行的绿黄红与下拉额度灯共用同一组变量：以前这里写死十六进制、深色再
     // 另写一组抬亮色，主题一换灯和行就对不上。现在浅色直接用变量、深色用同一
     // 变量混白抬亮，改一处两处同步；数值与重置时间用等宽数字，刷新时不跳动。
     '.wbs-model-quota-badge{flex:0 0 auto;padding:1px 5px;border-radius:999px;background:color-mix(in srgb,var(--wbs-usage-success,#4fae76) 15%,transparent);color:color-mix(in srgb,var(--wbs-usage-success,#4fae76) 78%,#14532d);font-size:10px;line-height:1.5}',
-    '.wbs-model-quota-tail{display:flex;align-items:center;gap:8px;flex:0 0 auto;margin-left:auto;min-width:0}',
-    '.wbs-model-quota-value{flex:0 0 auto;font-size:12px;font-weight:700;color:var(--wbs-usage-success-ink,var(--wbs-usage-success,#4fae76));font-variant-numeric:tabular-nums}',
+    // 额度卡第一行左侧：与模型选择器同一套图标容器（.wbs-session-usage-model-glyph）和模型名，
+    // 名称过长时省略，保证右侧状态与绿色角标不被挤掉。
+    '.wbs-model-quota-model{display:flex;align-items:center;gap:5px;flex:0 1 auto;min-width:0}',
+    '.wbs-model-quota-model .wbs-session-usage-model-glyph{flex:0 0 16px}',
+    '.wbs-model-quota-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;line-height:1.4;color:var(--wbs-usage-text,var(--wb-color-text-primary,#1f1f1f))}',
+    '.wbs-model-quota-tail{display:flex;align-items:center;gap:6px;flex:0 0 auto;margin-left:auto;min-width:0}',
+    '.wbs-model-quota-value{flex:0 0 auto;font-size:12px;font-weight:600;color:var(--wbs-usage-success-ink,var(--wbs-usage-success,#4fae76));font-variant-numeric:tabular-nums}',
     '.wbs-model-quota-row.is-low .wbs-model-quota-value{color:var(--wbs-usage-warning-ink,var(--wbs-usage-warning,#d4a843))}',
     '.wbs-model-quota-row.is-exhausted .wbs-model-quota-value{color:var(--wbs-usage-danger-ink,var(--wbs-usage-danger,#d96b62))}',
     '.wbs-model-quota-row.is-crit .wbs-model-quota-value{color:var(--wbs-usage-danger-ink,var(--wbs-usage-danger,#d96b62))}',
-    '.wbs-model-quota-foot{display:flex;align-items:center;gap:8px;min-width:0}',
+    '.wbs-model-quota-foot{display:flex;align-items:center;gap:6px;min-width:0}',
     '.wbs-model-quota-spacer{flex:1 1 auto}',
     '.wbs-model-quota-track{flex:1 1 auto;min-width:0;height:10px;border-radius:999px;background:var(--wbs-usage-track,color-mix(in srgb,var(--wbs-usage-text,#1f1f1f) 10%,transparent));overflow:hidden}',
     '.wbs-model-quota-track i{display:block;height:100%;border-radius:999px;background:var(--wbs-usage-success,#4fae76);transition:width var(--wbs-usage-duration-progress,220ms) var(--wbs-usage-ease,ease)}',
     '.wbs-model-quota-row.is-low .wbs-model-quota-track i{background:var(--wbs-usage-warning,#d4a843)}',
     '.wbs-model-quota-row.is-exhausted .wbs-model-quota-track i{background:var(--wbs-usage-danger,#d96b62)}',
     '.wbs-model-quota-row.is-crit .wbs-model-quota-track i{background:var(--wbs-usage-danger,#d96b62)}',
-    '.wbs-model-quota-reset{flex:0 0 auto;font-size:11px;color:var(--wbs-usage-text-tertiary,var(--wb-icon-secondary,#666));white-space:nowrap;font-variant-numeric:tabular-nums}',
+    '.wbs-model-quota-reset{flex:0 0 auto;font-size:10px;letter-spacing:-.5px;color:var(--wbs-usage-text-tertiary,var(--wb-icon-secondary,#666));white-space:nowrap;font-variant-numeric:tabular-nums}',
     // 还没有可反推的额度：一行说明放在数值的位置，不给百分比。
-    '.wbs-model-quota-hint{font-size:12px;line-height:1.5;color:var(--wbs-usage-text-secondary,var(--wb-color-text-secondary,#666))}',
+    // 提示与倒计时一行排得下就左右配对，排不下整项换行；提示本身永不折行，
+    // 否则窄窗里倒计时不让宽，中文提示会被挤成一列单字把额度卡拉出几倍高。
+    '.wbs-model-quota-hint{flex-wrap:wrap;gap:2px 6px;font-size:12px;line-height:1.5;color:var(--wbs-usage-text-secondary,var(--wb-color-text-secondary,#666))}',
+    '.wbs-model-quota-hint>span:first-child{flex:1 1 auto;min-width:0;letter-spacing:-.2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+    '.wbs-model-quota-hint .wbs-model-quota-reset{margin-left:auto;white-space:nowrap}',
     // 深色宿主下徽标底加深一点；数值色由 --wbs-usage-*-ink 在深色档位直接给本色，不再混白。
     ':is(html[data-theme="dark"],html.cb-dark,body[data-vscode-theme-name*="dark" i]) .wbs-model-quota-badge{background:color-mix(in srgb,var(--wbs-usage-success,#4fae76) 24%,transparent);color:color-mix(in srgb,var(--wbs-usage-success,#4fae76) 68%,#fff)}',
     '.wbs-sess-list{flex:1 1 auto;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:6px;margin-bottom:8px;scrollbar-width:thin;scrollbar-color:transparent transparent}',
@@ -45238,7 +46027,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-update-head{display:flex;align-items:center;gap:8px;margin-bottom:6px}',
     '.wbs-update-dot{width:8px;height:8px;border-radius:50%;background:#e24b4a;flex-shrink:0}',
     '.wbs-update-title{font-size:12px;font-weight:600;color:var(--wb-color-text-primary,#1f1f1f)}',
-    '.wbs-update-notes{font-size:12px;line-height:1.6;color:var(--wb-color-text-secondary,#666);white-space:pre-wrap;overflow:visible;overflow-wrap:anywhere;margin-bottom:10px}',
+    // 版本说明逐条累积后很长：最多完整显示 10 行（12px × 1.6 × 10 = 192px），超出部分改为框内滚动，
+    // 避免更新卡片把关于页其余内容一路顶下去。
+    '.wbs-update-notes{font-size:12px;line-height:1.6;color:var(--wb-color-text-secondary,#666);white-space:pre-wrap;max-height:192px;overflow-y:auto;overscroll-behavior:contain;overflow-wrap:anywhere;padding-right:2px;scrollbar-width:thin;margin-bottom:10px}',
     '.wbs-update-actions{display:flex;align-items:center;gap:10px;min-width:0}',
     '.wbs-update-btn{font-size:12px;font-weight:600;color:var(--wb-button-primary-fg,#fff);background:var(--wb-button-primary-bg,#1f1f1f);border:none;padding:6px 10px;border-radius:8px;cursor:pointer;transition:opacity .15s;flex:0 0 112px;min-width:112px;box-sizing:border-box;white-space:nowrap}',
     '.wbs-update-btn:hover{opacity:.85}',
@@ -45565,6 +46356,59 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-transfer-switch:focus-visible,.wbs-transfer-toggle:focus-visible,.wbs-modal-btn:focus-visible,.wbs-sess-bbtn:focus-visible,.wbs-sess-auto-all:focus-visible,.wbs-acct-io:focus-visible{outline:2px solid var(--wb-accent-blue,#4f86ff);outline-offset:2px}',
     // 选项行与勾选行只在键盘 Tab 时显示中性焦点，鼠标点击不出现蓝色外框，与会话页多选一致。
     '.wbs-transfer-choice:has(input:focus-visible),.wbs-transfer-option:has(input:focus-visible){outline:2px solid color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 45%,transparent);outline-offset:-1px}',
+    // 导出账号弹窗（方案 A）：原生极简，复用产品主色与细发丝边框，选中态与会话页 .wbs-sess-row 一致。
+    '.wbs-acctx-modal{display:flex;box-sizing:border-box;width:min(436px,calc(100% - 24px));max-height:calc(100% - 24px);flex-direction:column;gap:0;overflow-y:auto;padding:16px 18px 14px;overscroll-behavior:contain;font-size:12px;line-height:1.5}',
+    '.wbs-acctx-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:0 0 12px}',
+    '.wbs-acctx-title{font-size:14px;font-weight:700;letter-spacing:-.2px;line-height:1.3;color:var(--wb-color-text-primary,#1f1f1f)}',
+    '.wbs-acctx-close{display:inline-flex;align-items:center;justify-content:center;flex:0 0 26px;width:26px;height:26px;margin-right:-5px;padding:0;border:0;border-radius:7px;background:transparent;color:var(--wb-icon-secondary,#666);cursor:pointer;transition:background .15s,color .15s}',
+    '.wbs-acctx-close:hover{background:var(--wb-bg-hover,#f5f5f5);color:var(--wb-color-text-primary,#1f1f1f)}',
+    '.wbs-acctx-close svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round}',
+    '.wbs-acctx-seg{display:flex;align-items:center;height:32px;padding:3px;gap:3px;border-radius:9px;background:color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 6%,transparent)}',
+    '.wbs-acctx-segbtn{flex:1;height:26px;border:0;border-radius:7px;background:transparent;color:var(--wb-color-text-secondary,#666);font-family:inherit;font-size:12px;font-weight:600;line-height:1;cursor:pointer;transition:background .15s,color .15s}',
+    '.wbs-acctx-segbtn:hover{color:var(--wb-color-text-primary,#1f1f1f)}',
+    '.wbs-acctx-segbtn.on{background:var(--wb-button-primary-bg,#1f1f1f);color:var(--wb-button-primary-fg,#fff);box-shadow:0 1px 4px rgba(0,0,0,.18)}',
+    '.wbs-acctx-copy{margin-top:8px;min-height:38px;display:flex;flex-direction:column;gap:2px}',
+    '.wbs-acctx-l1{font-size:12px;line-height:1.5;color:var(--wb-color-text-secondary,#666);overflow-wrap:anywhere}',
+    '.wbs-acctx-l2{font-size:12px;line-height:1.5;color:var(--wb-color-text-tertiary,#999);overflow-wrap:anywhere}',
+    '.wbs-acctx-warn{color:color-mix(in srgb,#d89b3c 88%,var(--wb-color-text-primary,#1f1f1f));font-weight:500}',
+    '.wbs-acctx-section{margin-top:16px}',
+    '.wbs-acctx-labelrow{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:7px}',
+    '.wbs-acctx-label{font-size:12px;font-weight:600;color:var(--wb-color-text-primary,#1f1f1f)}',
+    '.wbs-acctx-meta{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--wb-color-text-tertiary,#999);font-variant-numeric:tabular-nums}',
+    '.wbs-acctx-all{display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:var(--wb-color-text-secondary,#666);user-select:none}',
+    '.wbs-acctx-allcheck{width:14px;height:14px;flex:0 0 14px;margin:0;accent-color:var(--wb-button-primary-bg,#1f1f1f);cursor:pointer}',
+    '.wbs-acctx-list{display:flex;flex-direction:column;gap:6px;max-height:194px;overflow-y:auto;scrollbar-width:thin;scrollbar-color:transparent transparent}',
+    '.wbs-acctx-row{position:relative;display:flex;align-items:center;gap:8px;min-height:34px;box-sizing:border-box;padding:6px 9px 6px 10px;border:1px solid transparent;border-radius:8px;cursor:default;transition:background .15s;user-select:none}',
+    '.wbs-acctx-row:hover{background:var(--wb-bg-hover,#f5f5f5)}',
+    '.wbs-acctx-row:has(input:checked){background:color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 8%,transparent);box-shadow:inset 2px 0 0 color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 50%,transparent)}',
+    '.wbs-acctx-check{width:14px;height:14px;flex:0 0 14px;margin:0 0 0 auto;accent-color:var(--wb-button-primary-bg,#1f1f1f);cursor:pointer}',
+    '.wbs-acctx-phone{font-size:12px;font-weight:600;letter-spacing:.3px;font-variant-numeric:tabular-nums;color:var(--wb-color-text-primary,#1f1f1f)}',
+    '.wbs-acctx-note{max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:var(--wb-color-text-secondary,#666)}',
+    '.wbs-acctx-setting{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:14px;padding-top:12px;border-top:1px solid var(--wb-border-subtle,#f0f0f0)}',
+    '.wbs-acctx-setting[hidden]{display:none!important}',
+    '.wbs-acctx-settingcopy{display:flex;flex-direction:column;gap:2px}',
+    '.wbs-acctx-settingtitle{font-size:12px;font-weight:600;color:var(--wb-color-text-primary,#1f1f1f)}',
+    '.wbs-acctx-settinginfo{font-size:12px;line-height:1.5;color:var(--wb-color-text-tertiary,#999)}',
+    '.wbs-acctx-pwwrap{position:relative;display:flex;align-items:center}',
+    '.wbs-acctx-pwinput{box-sizing:border-box;width:100%;height:34px;padding:5px 34px 5px 10px;border:1px solid var(--wb-border-default,#e5e5e5);border-radius:8px;background:var(--wb-bg-popover,#fff);color:var(--wb-color-text-primary,#1f1f1f);font:inherit;font-size:12px;outline:none;transition:border-color .15s,box-shadow .15s}',
+    '.wbs-acctx-pwinput::placeholder{color:var(--wb-color-text-tertiary,#999)}',
+    '.wbs-acctx-pwinput:focus{border-color:var(--wb-button-primary-bg,#1f1f1f);box-shadow:0 0 0 2px color-mix(in srgb,var(--wb-button-primary-bg,#1f1f1f) 20%,transparent)}',
+    '.wbs-acctx-pwinput[data-err="1"]{border-color:#e05a5a}',
+    '.wbs-acctx-eye{position:absolute;right:5px;width:24px;height:24px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--wb-icon-tertiary,#999);display:flex;align-items:center;justify-content:center;cursor:pointer}',
+    '.wbs-acctx-eye:hover{color:var(--wb-color-text-primary,#1f1f1f);background:var(--wb-bg-hover,#f5f5f5)}',
+    '.wbs-acctx-eye svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}',
+    '.wbs-acctx-pwerr{margin-top:5px;font-size:12px;line-height:1.5;color:#d94848}',
+    '.wbs-acctx-pwerr[hidden]{display:none!important}',
+    '.wbs-acctx-actions{margin-top:16px;padding-top:11px;border-top:1px solid var(--wb-border-subtle,#f0f0f0);display:flex;align-items:center;justify-content:space-between;gap:8px}',
+    '.wbs-acctx-footmeta{font-size:12px;color:var(--wb-color-text-tertiary,#999)}',
+    '.wbs-acctx-btns{display:flex;gap:8px;margin-left:auto}',
+    '.wbs-acctx-btn{min-width:60px;padding:7px 13px;border:1px solid var(--wb-border-default,#e5e5e5);border-radius:8px;background:var(--wb-bg-popover,#fff);color:var(--wb-color-text-secondary,#666);font-family:inherit;font-size:12px;line-height:1.35;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;transition:background .15s,color .15s,opacity .15s}',
+    '.wbs-acctx-btn:hover{background:var(--wb-bg-hover,#f5f5f5);color:var(--wb-color-text-primary,#1f1f1f)}',
+    '.wbs-acctx-btn.primary{background:var(--wb-button-primary-bg,#1f1f1f);color:var(--wb-button-primary-fg,#fff);border-color:var(--wb-button-primary-bg,#1f1f1f);font-weight:600;min-width:92px;font-variant-numeric:tabular-nums}',
+    '.wbs-acctx-btn.primary:hover:not(:disabled){background:var(--wb-button-primary-bg-hover,var(--wb-button-primary-bg,#1f1f1f))}',
+    '.wbs-acctx-btn:disabled{opacity:.4;cursor:default}',
+    '.wbs-acctx-segbtn:focus-visible,.wbs-acctx-close:focus-visible,.wbs-acctx-eye:focus-visible,.wbs-acctx-btn:focus-visible,.wbs-acctx-allcheck:focus-visible,.wbs-acctx-check:focus-visible{outline:2px solid var(--wb-accent-blue,#4f86ff);outline-offset:2px}',
+    '.wbs-acctx-pwinput:focus-visible{outline:none}',
     '.wbs-login-body{display:flex;flex-direction:column;gap:9px;margin-bottom:16px}',
     '.wbs-login-option{display:flex;align-items:flex-start;gap:10px;width:100%;box-sizing:border-box;padding:12px 13px;border:1px solid transparent;border-radius:11px;background:var(--wb-bg-popover,#fff);cursor:pointer;text-align:left;transition:border-color .16s,background .16s,box-shadow .16s;font-family:inherit}',
     '.wbs-login-option:hover{border-color:var(--wb-border-strong,#b9b9bd);background:var(--wb-bg-hover,#f5f5f5)}',
@@ -45656,7 +46500,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       // 模型名放不下时才换行：字段基宽 120，标签与触发条能同排就同排。
       '.wbs-session-usage-popover .wbs-session-usage-model-field{flex:1 1 120px}' +
       '.wbs-session-usage-popover .wbs-session-usage-controls{gap:10px;padding:8px}' +
-      '.wbs-session-usage-popover .wbs-session-usage-quota{padding:8px}' +
+      '.wbs-session-usage-popover .wbs-session-usage-quota{padding:6px 8px}' +
     '}',
     '@container wbs-usage (max-width:196px){' +
       '.wbs-session-usage-popover .wbs-session-usage-detail-title-row{gap:2px}' +
@@ -45673,7 +46517,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       // 极窄窗里免费标记让位给模型名：名称读全比一个徽标更重要。
       '.wbs-session-usage-popover .wbs-session-usage-quota .wbs-model-quota-badge{display:none}' +
       '.wbs-session-usage-popover .wbs-session-usage-quota .wbs-session-usage-quota-reset{display:none}' +
-      '.wbs-session-usage-popover .wbs-session-usage-quota .wbs-model-quota-hint{font-size:12px;line-height:1.5}' +
+      '.wbs-session-usage-popover .wbs-session-usage-quota .wbs-model-quota-reset{display:none}' +
+      '.wbs-session-usage-popover .wbs-session-usage-quota .wbs-model-quota-hint{font-size:12px;line-height:1.5;flex-wrap:nowrap}' +
     '}',
     // 上下文占用折叠：只收这一个模块（藏起液罐与下方明细），剩一行「标题 + 百分比」；
     // 其它模块、宽度与位置保持原样，再点展开恢复原高度。
@@ -45710,6 +46555,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-session-usage-popover.is-narrow .wbs-session-usage-slider-title{gap:4px;font-size:11px}',
     '.wbs-session-usage-popover.is-narrow .wbs-session-usage-slider-value-roll{font-size:11px}',
     '.wbs-session-usage-popover.is-narrow .wbs-session-usage-quota .wbs-model-quota-foot{display:none}',
+    '.wbs-session-usage-popover.is-narrow .wbs-session-usage-quota .wbs-model-quota-hint{flex-wrap:nowrap}',
+    '.wbs-session-usage-popover.is-narrow .wbs-session-usage-quota .wbs-model-quota-reset{display:none}',
     '.wbs-session-usage-popover.is-narrow .wbs-session-usage-quota .wbs-session-usage-quota-reset{display:none}',
     // 最窄一档（140px 附近）：标题文字、四个操作按钮与复制按钮同排全显；
     // 标题与按钮收字号，去掉装饰圆点，不靠隐藏标题让位。
