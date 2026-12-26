@@ -84,6 +84,10 @@ const {
   getUpdateAttemptTiming,
   isUpdateAttemptActive,
   parseUpdateAttemptReceipts,
+  buildPowerShellDownloadScript,
+  interpretPowerShellDownloadResult,
+  buildPowerShellGetScript,
+  parsePowerShellGetOutput,
 } = require('./update-service.js');
 const { createSessionSearch } = require('./session-search.js');
 const { normalizeSearchRequest } = require('./search-request.js');
@@ -1278,6 +1282,7 @@ const updateState = {
   // 统一更新尝试契约：阶段截止时间、是否可重试/需手动处理，供面板恢复展示。
   attempt: null,
   source: null, // 本次/上次检查成功的更新源（github | gitee），用于粘性优先与面板展示
+  releaseUrl: null, // 对应 Release 页面地址：下载/校验/安装失败时供面板给出系统浏览器手动下载入口
   // 同一版本、同一安装包在各个源上的下载地址。下载失败时按这个列表换源，
   // 而不是在同一个被墙/404 的 URL 上重试到放弃。
   mirrors: [],
@@ -1291,8 +1296,9 @@ let updateDownloadPromise = null;
 // 检查更新的单飞 Promise：并发请求（启动检查 + 面板打开 + 手动点击）复用同一次网络请求，
 // 避免多个源被打两遍、也避免后返回的旧结果覆盖新状态。
 let updateCheckPromise = null;
-// Node 自带 CA 无法验证代理/杀毒软件证书链时，整个更新链路改用系统证书链。
-let updateUsesPowerShellTransport = false;
+// Node 自带 CA 无法验证代理/杀毒软件证书链时，只把「该主机」记入系统证书链通道。
+// 不做全局布尔锁存：GitHub API 证书失败不能把本身直连正常的 Gitee 下载也拖进 PowerShell。
+const updatePowerShellHosts = new Set();
 let updateApplyPromise = null;
 // 返回 404 的更新源冷却表：sourceId -> 冷却截止时间（毫秒）。
 // Gitee 仓库当前没有发布 Release，必须记住这个结论而不是每 6 小时再打一次。
@@ -1630,27 +1636,54 @@ function isCertificateError(error) {
   return /UNABLE_TO_VERIFY_LEAF_SIGNATURE|UNABLE_TO_GET_ISSUER_CERT|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|CERT_|unable to verify the first certificate|unable to get (local )?issuer|certificate/i.test(text);
 }
 
-function powerShellQuote(value) {
-  return "'" + String(value == null ? '' : value).replace(/'/g, "''") + "'";
+function hostnameOfUrl(value) {
+  try { return new URL(String(value || '')).hostname.toLowerCase(); } catch (_) { return ''; }
+}
+
+function rememberPowerShellHost(urlOrHost) {
+  const raw = String(urlOrHost || '').trim().toLowerCase();
+  const host = raw.includes('://') ? hostnameOfUrl(raw) : raw;
+  if (!host || updatePowerShellHosts.has(host)) return false;
+  updatePowerShellHosts.add(host);
+  return true;
+}
+
+// Release 页面地址只接受 https 的 github.com / gitee.com 官方主机与发布页路径，供系统浏览器手动下载兜底。
+// 未指定源时默认给 Gitee 发布页：国内用户手动下载兜底不依赖 GitHub 可达性。
+function releasePageUrlOf(rawUrl, sourceId) {
+  const value = String(rawUrl || '').trim();
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol === 'https:' && !parsed.username && !parsed.password &&
+        (!parsed.port || parsed.port === '443') &&
+        (parsed.hostname === 'github.com' || parsed.hostname === 'gitee.com') &&
+        parsed.pathname.includes('/releases')) {
+      return parsed.toString();
+    }
+  } catch (_) {}
+  return sourceId === 'github'
+    ? `https://github.com/${UPDATE_REPO}/releases`
+    : `https://gitee.com/${UPDATE_GITEE_REPO}/releases`;
 }
 
 // Node 使用自带 CA，无法验证公司代理/杀毒软件注入的证书链时，
-// 退回 Windows 系统证书链（PowerShell Invoke-WebRequest）读取 JSON。
+// 退回 Windows 系统证书链（HttpWebRequest）读取响应，返回契约与 httpsGet 完全一致。
 function httpsGetPowerShell(url, timeoutMs) {
   return new Promise((resolve, reject) => {
-    const seconds = Math.max(5, Math.ceil((Number(timeoutMs) || UPDATE_REQ_TIMEOUT) / 1000));
-    const script = [
-      '$ErrorActionPreference="Stop";',
-      '$ProgressPreference="SilentlyContinue";',
-      '[Console]::OutputEncoding=[Text.Encoding]::UTF8;',
-      // 不跟随重定向：URL 已按白名单校验，跨主机跳转一律视为失败，避免
-      // 系统证书链通道把请求带到未校验的主机。
-      `$r=Invoke-WebRequest -UseBasicParsing -Uri ${powerShellQuote(url)} -Headers @{'User-Agent'='WorkDaddy/${DAEMON_VERSION}';'Accept'='application/vnd.github+json'} -TimeoutSec ${seconds} -MaximumRedirection 0 -ErrorAction Stop;`,
-      'Write-Output ("__STATUS__" + [int]$r.StatusCode);',
-      'Write-Output $r.Content',
-    ].join(' ');
+    const ms = Math.max(5000, Number(timeoutMs) || UPDATE_REQ_TIMEOUT);
+    const script = buildPowerShellGetScript({
+      url,
+      timeoutMs: ms,
+      userAgent: 'WorkDaddy/' + DAEMON_VERSION,
+    });
     let settled = false;
-    const finish = (fn, value) => { if (settled) return; settled = true; fn(value); };
+    let timer = null;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      fn(value);
+    };
     let child;
     try {
       child = spawn('powershell', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-Command', script], { windowsHide: true });
@@ -1663,11 +1696,15 @@ function httpsGetPowerShell(url, timeoutMs) {
     child.stderr.on('data', (chunk) => { stderr += String(chunk); });
     child.on('error', (error) => finish(reject, error));
     child.on('close', (code) => {
-      if (code !== 0) return finish(reject, new Error('系统证书链请求失败: ' + stderr.trim().slice(0, 200)));
-      const match = stdout.match(/__STATUS__(\d+)\r?\n([\s\S]*)$/);
-      if (!match) return finish(reject, new Error('系统证书链响应格式无效'));
-      finish(resolve, { status: Number(match[1]), body: match[2] });
+      const parsed = parsePowerShellGetOutput(code, stdout, stderr);
+      if (parsed.error) return finish(reject, parsed.error);
+      finish(resolve, { status: parsed.status, body: parsed.body, headers: parsed.headers });
     });
+    timer = setTimeout(() => {
+      try { child.kill(); } catch (_) {}
+      finish(reject, new Error('系统证书链请求超时'));
+    }, ms + 10000);
+    if (typeof timer.unref === 'function') timer.unref();
   });
 }
 
@@ -1689,6 +1726,22 @@ function httpsGet(url, timeoutMs) {
     req.on('error', (error) => finish(reject, error));
     req.setTimeout(timeoutMs || UPDATE_REQ_TIMEOUT, () => { req.destroy(new Error('request timeout')); });
   });
+}
+
+// 元数据请求（Releases API 与 update-manifest.json）：优先 Node 直连；Node 证书链失败时
+// 只把该主机记入系统证书链通道并本次回退，不影响其它证书正常的源。
+async function httpsGetWithFallback(url, timeoutMs) {
+  const host = hostnameOfUrl(url);
+  if (!(IS_WIN && host && updatePowerShellHosts.has(host))) {
+    try {
+      return await httpsGet(url, timeoutMs);
+    } catch (error) {
+      if (!IS_WIN || !isCertificateError(error)) throw error;
+      rememberPowerShellHost(host || url);
+      log('[update] Node TLS 证书链不可用 改用系统证书链请求 ' + (host || url) + ': ' + (error.message || error));
+    }
+  }
+  return httpsGetPowerShell(url, timeoutMs);
 }
 
 // 从 Release body 解析 SHA-256（发布时把 `SHA256: <hex>` 写进 Release notes）
@@ -1729,6 +1782,7 @@ function updateCachePayload() {
   return {
     latest: updateState.latest,
     source: updateState.source,
+    releaseUrl: updateState.releaseUrl || null,
     dmgUrl: updateState.dmgUrl,
     dmgSize: updateState.dmgSize,
     assetName: updateState.assetName,
@@ -1770,6 +1824,7 @@ function applyCachedUpdateCheck(rawCache) {
   updateState.notes = cache.notes || '';
   updateState.publishedAt = cache.publishedAt || null;
   updateState.checkedAt = cache.checkedAt || Date.now();
+  updateState.releaseUrl = releasePageUrlOf(cache.releaseUrl, cache.source || updateState.source);
   updateState.message = updateState.hasUpdate ? '发现新版本 v' + cachedLatest : '已是最新版本';
   return true;
 }
@@ -1879,15 +1934,9 @@ function checkUpdateWindows(force) {
     sources: order.map((source) => source.id),
     portable: IS_PORTABLE_WIN,
   });
-  updateUsesPowerShellTransport = false;
   let emptySources = 0;
   const attempts = order.map((source, orderIndex) => {
-    const fetchRelease = () => httpsGet(source.api).catch((error) => {
-      if (!isCertificateError(error)) throw error;
-      updateUsesPowerShellTransport = true;
-      log(`[update] Node TLS 证书链不可用 改用系统证书链请求 ${source.id} Releases: ` + (error.message || error));
-      return httpsGetPowerShell(source.api, UPDATE_REQ_TIMEOUT);
-    });
+    const fetchRelease = () => httpsGetFollow(source.api, UPDATE_REQ_TIMEOUT);
     return fetchRelease()
       .then(({ status, body }) => {
         if (status !== 200) {
@@ -1989,10 +2038,7 @@ function checkUpdateWindows(force) {
       for (const candidate of candidates) {
         if (candidate && candidate.source) delete updateSourceCooldowns[candidate.source.id];
       }
-      updateState.releaseUrl = selectedCandidate.rel.html_url ||
-        (selectedCandidate.source.id === 'gitee'
-          ? `https://gitee.com/${UPDATE_GITEE_REPO}/releases`
-          : `https://github.com/${UPDATE_REPO}/releases`);
+      updateState.releaseUrl = releasePageUrlOf(selectedCandidate.rel.html_url, selectedCandidate.source.id);
       updateState.notes = String(latestCandidate.rel.body || '').slice(0, 4000);
       updateState.publishedAt = selectedCandidate.rel.published_at || selectedCandidate.rel.created_at || null;
       updateState.assetName = primaryAssetName;
@@ -2058,11 +2104,10 @@ function checkUpdateWindows(force) {
   return updateCheckPromise;
 }
 
-// 仅从白名单域下载，自动跟随 GitHub 302，硬限制单个文件大小。
-// 系统证书链下载：PowerShell 使用 Windows 证书存储，能通过公司代理/杀毒软件注入的根证书。
-// 这里用 HttpWebRequest + Range + 追加写，而不是 Invoke-WebRequest -OutFile：
-// 后者不支持续传、且 -TimeoutSec 是整包总时长，40MB 慢速链路上必然被掐断，
-// 每次重试又从 0 开始 —— 表现就是「一直在下载」永远下不完。
+// 仅从白名单域下载，自动跟随 GitHub / Gitee 302，硬限制单个文件大小。
+// 系统证书链下载：PowerShell HttpWebRequest 用 Windows 证书存储过公司代理/杀软根证书，
+// 脚本逻辑由 update-service.buildPowerShellDownloadScript 统一生成（支持续传、逐跳白名单、
+// 206/Content-Length 对齐与状态码校验），这里负责落盘字节计数与按退出码清理残卷。
 function downloadUrlToFilePowerShell(url, dest, options) {
   const opts = options || {};
   if (!validateAssetUrl(url)) return Promise.reject(new Error('下载地址不在允许的白名单: ' + url));
@@ -2082,127 +2127,97 @@ function downloadUrlToFilePowerShell(url, dest, options) {
   }
   return new Promise((resolve, reject) => {
     let settled = false;
-    const finish = (fn, value) => { if (settled) return; settled = true; fn(value); };
-    const fail = (error) => {
-      // 保留已下载字节（不删 dest），交给上层重试续传；只有纯错误才丢弃。
-      finish(reject, error);
+    let stallTimer = null;
+    const stallMs = Math.max(500, Number(opts.stallTimeoutMs) ||
+      (typeof UPDATE_STALL_TIMEOUT === 'number' ? UPDATE_STALL_TIMEOUT : 90000));
+    const stallTick = Math.min(1000, Math.max(100, Math.floor(stallMs / 3)));
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      if (stallTimer) clearTimeout(stallTimer);
+      fn(value);
     };
-    const script = [
-      '$ErrorActionPreference="Stop";',
-      '$ProgressPreference="SilentlyContinue";',
-      '[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12;',
-      `$dest = ${powerShellQuote(dest)};`,
-      `$existing = ${existing};`,
-      `$maxBytes = ${Math.floor(maxBytes)};`,
-      `$url = ${powerShellQuote(url)};`,
-      '$maxHops = 6;',
-      '$hops = 0;',
-      // 手工跟随 3xx：自动重定向会把请求带到任意主机，必须在每一跳都校验协议、
-      // 端口与主机白名单（与 validateAssetUrl 同一套规则），超出跳数直接失败。
-      'while ($true) {',
-      '  $resp = $null;',
-      '  $req = [Net.HttpWebRequest]::Create($url);',
-      `  $req.UserAgent = ${powerShellQuote('WorkDaddy/' + DAEMON_VERSION)};`,
-      '  $req.Timeout = 30000;', // 建连/等响应头
-      '  $req.ReadWriteTimeout = 90000;', // 单次读超时：只要还在出数据就不会断
-      '  $req.AllowAutoRedirect = $false;',
-      '  $req.MaximumAutomaticRedirections = 1;',
-      '  if ($existing -gt 0) { $req.AddRange($existing) }',
-      '  $redirect = $null;',
-      '  try { $resp = $req.GetResponse() } catch {',
-      '    $r = $_.Exception.Response;',
-      '    if (-not $r) { [Console]::Error.WriteLine($_.Exception.Message); exit 4 }',
-      '    $code = [int]$r.StatusCode;',
-      '    if ($code -ge 300 -and $code -lt 400) {',
-      '      $redirect = [string]$r.Headers["Location"];',
-      '      $r.Close();',
-      '      if ([string]::IsNullOrWhiteSpace($redirect)) { [Console]::Error.WriteLine("重定向响应缺少 Location"); exit 5 }',
-      '    } elseif ($code -eq 416) { exit 3 }',
-      '    else { [Console]::Error.WriteLine($_.Exception.Message); exit 4 }',
-      '  }',
-      '  if (-not $redirect) { break }',
-      '  $hops = $hops + 1;',
-      '  if ($hops -gt $maxHops) { [Console]::Error.WriteLine("重定向次数超过上限"); exit 5 }',
-      '  if ([Uri]::IsWellFormedUriString($redirect, [UriKind]::Absolute)) { $next = [Uri]$redirect } else { $next = [Uri]::new([Uri]$url, $redirect) }',
-      '  if ($next.Scheme -ne "https") { [Console]::Error.WriteLine("重定向协议被拒绝"); exit 5 }',
-      '  if (-not [string]::IsNullOrEmpty($next.UserInfo)) { [Console]::Error.WriteLine("重定向地址包含凭据"); exit 5 }',
-      '  if ($next.Port -ne 443) { [Console]::Error.WriteLine("重定向端口被拒绝"); exit 5 }',
-      '  $nextHost = $next.Host.ToLowerInvariant();',
-      '  $hostAllowed = ($nextHost -eq "github.com" -or $nextHost -eq "api.github.com" -or $nextHost -eq "gitee.com" -or $nextHost.EndsWith(".githubusercontent.com") -or $nextHost.EndsWith(".gitee.com"));',
-      '  if (-not $hostAllowed) { [Console]::Error.WriteLine("重定向目标不在白名单: " + $nextHost); exit 5 }',
-      '  $url = $next.AbsoluteUri;',
-      '}',
-      '$status = [int]$resp.StatusCode;',
-      'if ($existing -gt 0 -and $status -eq 206) { $mode = [IO.FileMode]::Append } else { $mode = [IO.FileMode]::Create }',
-      '$fs = [IO.File]::Open($dest, $mode, [IO.FileAccess]::Write);',
-      '$src = $resp.GetResponseStream();',
-      '$buf = New-Object byte[] 262144;',
-      '$written = if ($mode -eq [IO.FileMode]::Append) { $existing } else { 0 };',
-      'while (($n = $src.Read($buf, 0, $buf.Length)) -gt 0) {',
-      '  if ($written + $n -gt $maxBytes) { [Console]::Error.WriteLine("更新包超过大小限制"); exit 6 }',
-      '  $fs.Write($buf, 0, $n); $written += $n; $fs.Flush() }',
-      '$fs.Close(); $src.Close(); $resp.Close();',
-      // 最终地址回传给 JS，由 validateAssetUrl 再复核一次。
-      '[Console]::Out.WriteLine("__FINALURL__" + $url);',
-      'exit 0;',
-    ].join(' ');
+    const removePartial = () => {
+      try { fs.rmSync(dest, { force: true, maxRetries: 5, retryDelay: 50 }); } catch (_) {}
+    };
+    const script = buildPowerShellDownloadScript({
+      dest,
+      existing,
+      maxBytes,
+      url,
+      userAgent: 'WorkDaddy/' + DAEMON_VERSION,
+    });
     let child;
     try {
       child = spawn('powershell', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-Command', script], { windowsHide: true });
     } catch (error) {
-      return fail(error);
+      return finish(reject, error);
     }
+    // JS 侧无数据看门狗：与 Node 下载一致按「磁盘字节数是否变化」判定停滞。
+    // 慢速滴流或 PowerShell 子进程自身挂起时不触发 ReadWriteTimeout，靠这里掐断并保留 .part 续传。
+    let lastSize = existing;
+    let lastChangeAt = Date.now();
+    const checkStall = () => {
+      if (settled) return;
+      let size = lastSize;
+      try {
+        const st = fs.statSync(dest);
+        if (st.isFile()) size = st.size;
+      } catch (_) {}
+      if (size !== lastSize) {
+        lastSize = size;
+        lastChangeAt = Date.now();
+        if (typeof opts.onProgress === 'function') {
+          try { opts.onProgress(size, 0); } catch (_) {}
+        }
+      } else if (Date.now() - lastChangeAt >= stallMs) {
+        try { child.kill(); } catch (_) {}
+        return finish(reject, new Error('系统证书链下载停滞超过 ' + Math.round(stallMs / 1000) + ' 秒'));
+      }
+      stallTimer = setTimeout(checkStall, stallTick);
+    };
+    // 不 unref：进行中的下载计时器应保持事件循环存活，所有收尾路径都会在 finish 里 clearTimeout。
+    stallTimer = setTimeout(checkStall, stallTick);
     let stderr = '';
     let stdout = '';
     child.stderr.on('data', (chunk) => { stderr += String(chunk); });
     child.stdout.on('data', (chunk) => { stdout += String(chunk); });
-    child.on('error', fail);
+    child.on('error', (error) => finish(reject, error));
     child.on('close', (code) => {
       let stat = null;
       try { stat = fs.statSync(dest); } catch (_) {}
       const size = stat && stat.isFile() ? stat.size : 0;
-      // 脚本只做主机白名单校验，最终地址还要用 JS 的 validateAssetUrl 复核：
-      // 脚本内规则被绕过（或脚本被替换）时仍不会把非白名单内容当成更新包。
-      const finalUrl = (/__FINALURL__(\S+)/.exec(stdout) || [])[1] || '';
-      if (finalUrl && !validateAssetUrl(finalUrl)) {
-        try { fs.rmSync(dest, { force: true, maxRetries: 5, retryDelay: 50 }); } catch (_) {}
-        return fail(new Error('下载重定向的最终地址不在允许的白名单: ' + finalUrl));
-      }
-      // 6 = 超过 maxBytes：超限的半成品没有续传价值，必须删掉，否则每次重试都会再超限。
-      if (code === 6) {
-        try { fs.rmSync(dest, { force: true, maxRetries: 5, retryDelay: 50 }); } catch (_) {}
-        return fail(new Error('更新包超过大小限制 500MB'));
-      }
-      // 3 = 服务端 416：本地字节数已不小于远端文件，按下载完成处理，交给哈希校验裁决。
-      const complete = code === 0 || code === 3 || (code === 4 && size > existing && size > 0);
-      if (!complete) {
-        return fail(new Error('系统证书链下载失败(code=' + code + '): ' + stderr.trim().slice(0, 200)));
-      }
-      if (size <= 0) return fail(new Error('下载文件为空'));
-      if (size > maxBytes) {
-        try { fs.rmSync(dest, { force: true }); } catch (_) {}
-        return fail(new Error('更新包超过大小限制 500MB'));
-      }
-      // 请求被中途打断但已有增量：当作可续传的错误，让上层重试。
-      if (code === 4 && size <= existing) {
-        return fail(new Error('系统证书链下载中断 已保留 ' + existing + ' 字节供续传'));
+      // 脚本已做逐跳白名单，最终地址仍由 JS validateAssetUrl 复核（双保险）。
+      // 只有完整下载才 resolve；传输中断即使已写部分字节也 reject 交给上层续传重试。
+      const result = interpretPowerShellDownloadResult({ code, stdout, stderr, size, maxBytes });
+      if (!result.ok) {
+        if (result.deleteFile) removePartial();
+        const error = new Error(result.error);
+        if (result.fatal) error.fatal = true;
+        return finish(reject, error);
       }
       if (typeof opts.onProgress === 'function') {
-        try { opts.onProgress(size, size); } catch (_) {}
+        try { opts.onProgress(result.size, result.totalBytes); } catch (_) {}
       }
-      finish(resolve, { size, totalBytes: size, resumed: existing > 0 });
+      finish(resolve, { size: result.size, totalBytes: result.totalBytes, resumed: result.resumed });
     });
   });
 }
 
 async function downloadAssetWithFallback(url, dest, options) {
-  if (updateUsesPowerShellTransport) return downloadUrlToFilePowerShell(url, dest, options);
+  const host = hostnameOfUrl(url);
+  if (IS_WIN && host && updatePowerShellHosts.has(host)) {
+    return downloadUrlToFilePowerShell(url, dest, options);
+  }
   try {
     return await downloadUrlToFile(url, dest, options);
   } catch (error) {
-    if (!isCertificateError(error)) throw error;
-    updateUsesPowerShellTransport = true;
-    log('[update] Node TLS 证书链不可用 改用系统证书链下载: ' + (error.message || error));
+    if (!IS_WIN || !isCertificateError(error)) throw error;
+    const failingHost = (error && error.updateHost) || host || url;
+    rememberPowerShellHost(failingHost);
+    // 初始主机与跳转后 CDN 主机一起记忆：避免下次同一镜像下载先撞一次注定失败的 Node TLS。
+    if (host) rememberPowerShellHost(host);
+    log('[update] Node TLS 证书链不可用 改用系统证书链下载 ' + String(failingHost) + ': ' + (error.message || error));
     return downloadUrlToFilePowerShell(url, dest, options);
   }
 }
@@ -2266,10 +2281,11 @@ function removeStaleUpdatePartials(dir, keepNames) {
   }
   const now = Date.now();
   for (const name of entries) {
-    const isPart = /\.part$/i.test(name);
+    const isPart = /\.part$/i.test(name) || /\.part\.json$/i.test(name);
     const isTempDir = /^download-/i.test(name);
     if (!isPart && !isTempDir) continue;
     if (isPart && keep.has(name)) continue;
+    if (/\.part\.json$/i.test(name) && keep.has(name.replace(/\.json$/i, ''))) continue;
     const full = path.join(dir, name);
     try {
       const st = fs.statSync(full);
@@ -2422,7 +2438,12 @@ function downloadUrlToFile(url, dest, options) {
       } catch (error) {
         return fail(error, true);
       }
-      req.on('error', (error) => fail(error, true));
+      req.on('error', (error) => {
+        if (error && typeof error === 'object' && isCertificateError(error)) {
+          try { error.updateHost = new URL(current).hostname.toLowerCase(); } catch (_) {}
+        }
+        fail(error, true);
+      });
       // 用「无数据容忍时长」而不是元数据超时：慢速链路只要还在出数据就不该被掐断。
       req.setTimeout(UPDATE_STALL_TIMEOUT, () => {
         try { req.destroy(); } catch (_) {}
@@ -2549,7 +2570,54 @@ async function downloadUpdateWindowsInternal() {
     }
     updateState.assetSha256 = expectedSha;
 
-    if (fs.existsSync(finalPath) && verifySha256(finalPath, expectedSha)) {
+    // 各更新源是分别构建再上传时，同名安装包的字节与哈希可能不同（例如 Gitee 镜像由本机重新构建）。
+    // 因此每个镜像只认「自己来源」公布的 SHA-256：换源后不得再拿另一个源的哈希校验，
+    // 也不得把一个源下载了一半的残卷接到另一个源的字节后面续传。
+    const shaOf = (value) => /\b[a-f0-9]{64}\b/i.test(String(value || ''))
+      ? String(value).trim().toLowerCase()
+      : null;
+    // 没有清单哈希的镜像：按顺序补取它自己来源的 SHA256SUMS.txt，取不到再退回主校验值。
+    for (const mirror of mirrors) {
+      if (shaOf(mirror.sha256) || !mirror.checksumsUrl || mirror.checksumsUrl === checksumsUrls[0]) continue;
+      if (checksumsUrls.includes(mirror.checksumsUrl)) {
+        try {
+          const own = await downloadChecksumsMap(checksumsTemp, [mirror.checksumsUrl], assetName);
+          mirror.sha256 = shaOf(own.map[assetName]);
+        } catch (_) {}
+      }
+    }
+    for (const mirror of mirrors) {
+      if (mirror.checksumsUrl && mirror.checksumsUrl === checksumsUrls[0] && !shaOf(mirror.sha256)) {
+        mirror.sha256 = expectedSha;
+      }
+    }
+    const mirrorShaOf = (mirror) => shaOf(mirror && mirror.sha256) || expectedSha;
+    const knownShas = Array.from(new Set([expectedSha, ...mirrors.map(mirrorShaOf)].filter(Boolean)));
+    if (knownShas.length > 1) {
+      log('[update] 各更新源公布的安装包哈希不一致 将按各源自己的校验值分别校验 ' + knownShas.length + ' 组');
+      updateDebug('mirror-hash-divergence', { assetName, hashes: knownShas.length });
+    }
+    const shaOfFile = (file) => {
+      for (const sha of knownShas) {
+        if (verifySha256(file, sha)) return sha;
+      }
+      return null;
+    };
+    // 残卷来源记录：<asset>.part.json 保存当前 .part 属于哪一组哈希，跨源换组时直接丢弃残卷。
+    const partOriginPath = partPath + '.json';
+    const readPartOrigin = () => {
+      try { return shaOf(JSON.parse(fs.readFileSync(partOriginPath, 'utf8')).sha256); } catch (_) { return null; }
+    };
+    const dropPartial = () => {
+      for (const file of [partPath, partOriginPath]) {
+        try { fs.rmSync(file, { force: true, maxRetries: 5, retryDelay: 50 }); } catch (_) {}
+      }
+    };
+    if (partialBytes() <= 0) dropPartial();
+
+    if (fs.existsSync(finalPath) && shaOfFile(finalPath)) {
+      expectedSha = shaOfFile(finalPath);
+      updateState.assetSha256 = expectedSha;
       const size = fs.statSync(finalPath).size;
       updateState.downloaded = true;
       updateState.verified = true;
@@ -2567,9 +2635,10 @@ async function downloadUpdateWindowsInternal() {
     if (fs.existsSync(finalPath)) {
       try { fs.rmSync(finalPath, { force: true }); } catch (_) {}
     }
-    // 残留的 .part 若已经超过声明大小（换过源的旧包），先丢掉再下。
-    if (expectedTotal && partialBytes() > expectedTotal) {
-      try { fs.rmSync(partPath, { force: true }); } catch (_) {}
+    // 残留的 .part 若已经超过所有源声明的包大小（换过版本的旧包），先丢掉再下。
+    const declaredMaxSize = Math.max(expectedTotal, ...mirrors.map((item) => Number(item.size) || 0));
+    if (declaredMaxSize && partialBytes() > declaredMaxSize) {
+      dropPartial();
     }
 
     const resumedFrom = partialBytes();
@@ -2595,17 +2664,29 @@ async function downloadUpdateWindowsInternal() {
     });
     try {
       let lastError = null;
-      for (let attempt = 1; attempt <= UPDATE_DOWNLOAD_ATTEMPTS; attempt += 1) {
-        // 失败按镜像列表轮转：第 1 次用当前源，之后依次换到另一个源的同一资产。
-        // 同一 release 的资产字节一致，换源仍能从 .part 续传，最终由 SHA-256 兜底。
+      // SHA-256 校验放进重试环内：某源返回 HTML 跳转页/错误页或截断内容导致哈希不符时，
+      // 删掉毒化的 .part 并轮换到下一个源重下，而不是跳出循环直接终结更新。
+      const maxAttempts = Math.max(UPDATE_DOWNLOAD_ATTEMPTS, mirrors.length * 2);
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
         const mirror = mirrors[(attempt - 1) % mirrors.length];
+        const mirrorSha = mirrorShaOf(mirror);
+        if (Number(mirror.size) > 0) expectedTotal = Number(mirror.size);
+        // 残卷不属于当前镜像这一组哈希时不能续传，否则两份不同字节拼在一起永远校验失败。
+        const partOrigin = readPartOrigin();
+        if (partialBytes() > 0 && partOrigin && partOrigin !== mirrorSha) {
+          log('[update] 残卷与源 ' + mirror.source + ' 的安装包不是同一份 已丢弃 ' + formatMegabytes(partialBytes()) + ' 重新下载');
+          updateDebug('download-part-discarded', { source: mirror.source, bytes: partialBytes() });
+          dropPartial();
+        }
+        try { fs.writeFileSync(partOriginPath, JSON.stringify({ sha256: mirrorSha })); } catch (_) {}
         if (attempt > 1) {
           const at = partialBytes();
-          updateState.message = '下载中断 正在重试 ' + attempt + '/' + UPDATE_DOWNLOAD_ATTEMPTS
+          updateState.status = 'downloading';
+          updateState.message = '下载中断 正在重试 ' + attempt + '/' + maxAttempts
             + ' 源 ' + mirror.source
             + (at > 0 ? ' 从 ' + formatMegabytes(at) + ' 处续传' : '');
           updateDebug('download-retry', { attempt, source: mirror.source, resumeFrom: at, error: lastError && lastError.message });
-          await new Promise((r) => setTimeout(r, 1500 * attempt));
+          await new Promise((r) => setTimeout(r, Math.min(5000, 1500 * (attempt - 1))));
         }
         try {
           await downloadAssetWithFallback(mirror.url, partPath, {
@@ -2613,14 +2694,33 @@ async function downloadUpdateWindowsInternal() {
             resume: true,
             onResumeReset: (bytes) => log('[update] 服务端未返回 206 丢弃已下载 ' + bytes + ' 字节重下'),
           });
+          updateState.status = 'verifying';
+          const downloadedStat = fs.statSync(partPath);
+          if (!downloadedStat.isFile() || downloadedStat.size <= 0) {
+            throw new Error('下载的安装包为空');
+          }
+          const matchedSha = shaOfFile(partPath);
+          if (!matchedSha) {
+            dropPartial();
+            throw new Error('SHA-256 校验失败 已删除损坏的安装包');
+          }
+          expectedSha = matchedSha;
+          updateState.assetSha256 = expectedSha;
           lastError = null;
           if (attempt > 1) log('[update] 换源下载成功: ' + mirror.source);
           break;
         } catch (error) {
           lastError = error;
-          log('[update] 下载失败 第 ' + attempt + '/' + UPDATE_DOWNLOAD_ATTEMPTS + ' 次 源 ' + mirror.source + ' '
+          if (error && error.fatal) throw error;
+          log('[update] 下载失败 第 ' + attempt + '/' + maxAttempts + ' 次 源 ' + mirror.source + ' '
             + (error && error.message ? error.message : error));
-          if (attempt >= UPDATE_DOWNLOAD_ATTEMPTS) throw error;
+          updateDebug('download-attempt-failed', {
+            attempt,
+            source: mirror.source,
+            error: error && error.message ? error.message : String(error),
+            keptBytes: partialBytes(),
+          });
+          if (attempt >= maxAttempts) throw error;
           if (mirrors.length > 1) {
             const next = mirrors[attempt % mirrors.length];
             if (next.source !== mirror.source) {
@@ -2641,12 +2741,13 @@ async function downloadUpdateWindowsInternal() {
     if (!stat.isFile() || stat.size <= 0) {
       throw new Error('下载的安装包为空');
     }
-    if (!verifySha256(partPath, expectedSha)) {
-      try { fs.rmSync(partPath, { force: true }); } catch (_) {}
+    if (!shaOfFile(partPath)) {
+      dropPartial();
       throw new Error('SHA-256 校验失败 已删除损坏的安装包');
     }
     try { fs.rmSync(finalPath, { force: true }); } catch (_) {}
     fs.renameSync(partPath, finalPath);
+    try { fs.rmSync(partOriginPath, { force: true }); } catch (_) {}
 
     updateState.downloaded = true;
     updateState.verified = true;
@@ -2685,6 +2786,22 @@ function applyUpdateWindows() {
   if (updateApplyPromise) return updateApplyPromise;
   updateApplyPromise = Promise.resolve()
     .then(() => applyUpdateWindowsInternal())
+    .catch((error) => {
+      // applyUpdateWindowsInternal 在 spawn 安装脚本前抛错（包格式无效、SHA-256 复核失败、
+      // 进程枚举失败等）时脚本从未启动，安装目录未被改动。此时若仍处于轻量模式，
+      // 记录该版本轻量包失败标记并切到完整安装包，避免用户点「重试」反复撞同一个坏轻量包。
+      if (updateState.updateMode === 'runtime' && updateState.fullUpdate) {
+        writeRuntimeFallbackMarker(updateState.latest);
+        if (switchUpdateStateToFull()) {
+          log('[update] 轻量更新安装前置校验失败 已切回完整安装包重试');
+          updateDebug('runtime-apply-fallback', {
+            latest: updateState.latest,
+            error: error && error.message ? error.message : String(error),
+          });
+        }
+      }
+      throw error;
+    })
     .finally(() => { updateApplyPromise = null; });
   return updateApplyPromise;
 }
@@ -3258,7 +3375,7 @@ function httpsGetFollow(url, timeoutMs, maxHops = 5) {
         return;
       }
       visited.push(current);
-      httpsGet(current, timeoutMs).then(({ status, body, headers }) => {
+      httpsGetWithFallback(current, timeoutMs).then(({ status, body, headers }) => {
         if (status >= 300 && status < 400 && headers && headers.location) {
           if (left <= 0) {
             reject(new Error('更新清单重定向次数超过上限'));
@@ -3452,7 +3569,7 @@ function checkUpdate(force) {
       for (const candidate of candidates) {
         if (candidate && candidate.source) delete updateSourceCooldowns[candidate.source.id];
       }
-      updateState.releaseUrl = selectedCandidate.rel.html_url || (selectedCandidate.source.id === 'gitee' ? `https://gitee.com/${UPDATE_GITEE_REPO}/releases` : null);
+      updateState.releaseUrl = releasePageUrlOf(selectedCandidate.rel.html_url, selectedCandidate.source.id);
       updateState.notes = latestCandidate.notes;
       updateState.dmgUrl = packageCandidate ? packageCandidate.dmgUrl : null;
       updateState.dmgSize = packageCandidate ? packageCandidate.dmgSize : 0;
@@ -3490,6 +3607,7 @@ function checkUpdate(force) {
         updateState.notes = c.notes;
         updateState.checkedAt = c.checkedAt || Date.now();
         if (UPDATE_SOURCES.some((s) => s.id === c.source)) updateState.source = c.source;
+        updateState.releaseUrl = releasePageUrlOf(c.releaseUrl, updateState.source);
         updateState.message = updateState.hasUpdate ? '发现新版本 v' + cachedLatest : '已是最新版本';
       } catch (_) {}
       // 失败时也持久化冷却信息，避免 daemon 重启后重打已知无效的源。
@@ -29041,6 +29159,8 @@ function handleApi(req, res) {
         current: DAEMON_VERSION,
         latest: st.latest,
         hasUpdate: st.hasUpdate,
+        status: st.status,
+        releaseUrl: releasePageUrlOf(st.releaseUrl, st.source),
         dmgUrl: st.dmgUrl,
         dmgSize: st.dmgSize,
         assetName: st.assetName,
@@ -29071,6 +29191,8 @@ function handleApi(req, res) {
       error: updateState.error || null,
       latest: updateState.latest,
       hasUpdate: updateState.hasUpdate,
+      source: updateState.source || null,
+      releaseUrl: releasePageUrlOf(updateState.releaseUrl, updateState.source),
       publishedAt: updateState.publishedAt || null,
       assetName: updateState.assetName || null,
       assetSize: Number(updateState.dmgSize) || 0,
@@ -29130,6 +29252,7 @@ function handleApi(req, res) {
         error: e.message,
         status: updateState.status,
         attemptId: updateState.attemptId,
+        releaseUrl: releasePageUrlOf(updateState.releaseUrl, updateState.source),
         applyLog: path.join(UPDATE_DIR, 'apply.log'),
         debugLog: UPDATE_DEBUG_LOG,
       }));

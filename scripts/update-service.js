@@ -64,6 +64,17 @@ const ALLOWED_ASSET_HOSTS = new Set([
   'api.github.com',
   'gitee.com',
 ]);
+const ALLOWED_ASSET_HOST_SUFFIXES = [
+  '.githubusercontent.com',
+  '.gitee.com',
+];
+
+function isAllowedAssetHost(hostname) {
+  const host = String(hostname || '').toLowerCase();
+  if (!host) return false;
+  return ALLOWED_ASSET_HOSTS.has(host) ||
+    ALLOWED_ASSET_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix));
+}
 
 function versionParts(version) {
   return String(version == null ? '' : version)
@@ -326,15 +337,275 @@ function validateAssetUrl(url) {
     if (parsed.protocol !== 'https:') return false;
     if (parsed.username || parsed.password) return false;
     if (parsed.port && parsed.port !== '443') return false;
-    const hostname = parsed.hostname.toLowerCase();
     // Release 资产会重定向到 GitHub/Gitee 控制的 CDN；只接受官方子域，
     // 避免放行任意第三方域名。
-    return ALLOWED_ASSET_HOSTS.has(hostname) ||
-      hostname.endsWith('.githubusercontent.com') ||
-      hostname.endsWith('.gitee.com');
+    return isAllowedAssetHost(parsed.hostname);
   } catch (_) {
     return false;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Windows 系统证书链通道（PowerShell HttpWebRequest）脚本与结果解析。
+// 纯函数集中在这里，便于在不联网的情况下直接做脚本行为测试与退出码单测。
+// ---------------------------------------------------------------------------
+
+function quotePowerShell(value) {
+  return "'" + String(value == null ? '' : value).replace(/'/g, "''") + "'";
+}
+
+// 与 validateAssetUrl 共用同一份主机白名单来源，避免 JS 与 PowerShell 两套规则漂移。
+function powerShellHostAllowedCondition(variable) {
+  const v = String(variable || '$nextHost');
+  const parts = [];
+  for (const host of ALLOWED_ASSET_HOSTS) parts.push(`${v} -eq '${host}'`);
+  for (const suffix of ALLOWED_ASSET_HOST_SUFFIXES) parts.push(`${v}.EndsWith('${suffix}')`);
+  return '(' + parts.join(' -or ') + ')';
+}
+
+// HttpWebRequest 在 AllowAutoRedirect=$false 时，Windows PowerShell 5.1 的 GetResponse()
+// 对 302 不抛异常而是直接返回 302 响应（GitHub 响应体 0 字节、Gitee 是 170 字节 HTML）。
+// 因此必须把「正常返回」和 catch 里的 WebException.Response 都收进同一个 $resp，
+// 在统一出口判断 3xx/200/206/416，绝不把 3xx 响应体当安装包写入磁盘。
+// 退出码约定：
+//   0 = 完整下载；3 = 416 且本地字节数与服务端一致（交哈希裁决）；
+//   4 = HTTP 错误或传输中断/截断（保留 .part 续传）；5 = 重定向策略拒绝；
+//   6 = 超过 maxBytes（删残卷）；7 = 续传位置/大小不符（删残卷重下）；8 = 空响应（删残卷）。
+function buildPowerShellDownloadScript(options) {
+  const opts = options || {};
+  const existing = Math.max(0, Math.floor(Number(opts.existing) || 0));
+  const maxBytes = Math.max(1, Math.floor(Number(opts.maxBytes) || 500 * 1024 * 1024));
+  const hostCondition = powerShellHostAllowedCondition('$nextHost');
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    "$ProgressPreference = 'SilentlyContinue'",
+    '[Console]::OutputEncoding = [Text.Encoding]::UTF8',
+    '[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12',
+    `$dest = ${quotePowerShell(opts.dest)}`,
+    `$existing = ${existing}`,
+    `$maxBytes = ${maxBytes}`,
+    `$url = ${quotePowerShell(opts.url)}`,
+    '$maxHops = 6',
+    '$hops = 0',
+    'while ($true) {',
+    '  $resp = $null',
+    '  $req = [Net.HttpWebRequest]::Create($url)',
+    "  $req.Method = 'GET'",
+    `  $req.UserAgent = ${quotePowerShell(opts.userAgent || 'WorkDaddy')}`,
+    "  $req.Accept = 'application/octet-stream'",
+    '  $req.Timeout = 30000',
+    '  $req.ReadWriteTimeout = 90000',
+    '  $req.AllowAutoRedirect = $false',
+    '  if ($existing -gt 0) { $req.AddRange($existing) }',
+    '  try { $resp = $req.GetResponse() } catch {',
+    '    $r = $_.Exception.Response',
+    '    if (-not $r -and $_.Exception.InnerException) { $r = $_.Exception.InnerException.Response }',
+    '    if (-not $r) { [Console]::Error.WriteLine($_.Exception.Message); exit 4 }',
+    '    $resp = $r',
+    '  }',
+    '  $code = [int]$resp.StatusCode',
+    '  if ($code -ge 300 -and $code -lt 400) {',
+    "    $loc = [string]$resp.Headers['Location']",
+    '    try { $resp.Close() } catch {}',
+    "    if ($code -eq 300 -or $code -eq 304 -or [string]::IsNullOrWhiteSpace($loc)) { [Console]::Error.WriteLine('重定向响应缺少有效 Location code=' + $code); exit 5 }",
+    '    $hops = $hops + 1',
+    "    if ($hops -gt $maxHops) { [Console]::Error.WriteLine('重定向次数超过上限'); exit 5 }",
+    '    $next = $null',
+    '    try { if ([Uri]::IsWellFormedUriString($loc, [UriKind]::Absolute)) { $next = [Uri]$loc } else { $next = [Uri]::new([Uri]$url, $loc) } } catch { [Console]::Error.WriteLine(\'重定向地址无效\'); exit 5 }',
+    "    if ($next.Scheme -ne 'https') { [Console]::Error.WriteLine('重定向协议被拒绝'); exit 5 }",
+    "    if (-not [string]::IsNullOrEmpty($next.UserInfo)) { [Console]::Error.WriteLine('重定向地址包含凭据'); exit 5 }",
+    "    if ($next.Port -ne 443) { [Console]::Error.WriteLine('重定向端口被拒绝'); exit 5 }",
+    '    $nextHost = $next.Host.ToLowerInvariant()',
+    `    if (-not ${hostCondition}) { [Console]::Error.WriteLine('重定向目标不在白名单: ' + $nextHost); exit 5 }`,
+    '    $url = $next.AbsoluteUri',
+    '    continue',
+    '  }',
+    '  if ($code -eq 416) {',
+    "    $cr416 = [string]$resp.Headers['Content-Range']",
+    '    try { $resp.Close() } catch {}',
+    '    $total416 = -1',
+    "    if ($cr416 -match '(\\d+)\\s*$') { $total416 = [long]$Matches[1] }",
+    "    [Console]::Out.WriteLine('__FINALURL__' + $url)",
+    "    if ($existing -le 0) { [Console]::Error.WriteLine('HTTP 416 且本地无可续传文件'); exit 4 }",
+    '    if ($total416 -ge 0 -and $total416 -ne $existing) { exit 7 }',
+    "    [Console]::Out.WriteLine('__RESULT__' + $existing + '|' + $existing + '|' + $existing)",
+    '    exit 3',
+    '  }',
+    '  if ($code -ne 200 -and $code -ne 206) {',
+    '    try { $resp.Close() } catch {}',
+    "    [Console]::Error.WriteLine('下载返回 HTTP ' + $code)",
+    '    exit 4',
+    '  }',
+    '  break',
+    '}',
+    '$statusCode = [int]$resp.StatusCode',
+    '$contentLength = [long]$resp.ContentLength',
+    "$crHeader = [string]$resp.Headers['Content-Range']",
+    '$totalFromRange = -1',
+    '$rangeStart = -1',
+    "if ($crHeader -match 'bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)') { $rangeStart = [long]$Matches[1]; if ($Matches[3] -ne '*') { $totalFromRange = [long]$Matches[3] } }",
+    '$startAt = 0',
+    '$mode = [IO.FileMode]::Create',
+    'if ($statusCode -eq 206) {',
+    '  if ($existing -gt 0) {',
+    "    if ($rangeStart -ne $existing) { try { $resp.Close() } catch {}; [Console]::Error.WriteLine('续传位置不匹配 本地 ' + $existing); [Console]::Out.WriteLine('__FINALURL__' + $url); exit 7 }",
+    '    $startAt = $existing',
+    '    $mode = [IO.FileMode]::Append',
+    '  } elseif ($rangeStart -gt 0) {',
+    "    try { $resp.Close() } catch {}",
+    "    [Console]::Error.WriteLine('首次下载返回非零起点 206')",
+    "    [Console]::Out.WriteLine('__FINALURL__' + $url)",
+    '    exit 7',
+    '  }',
+    '}',
+    '$expectedLen = -1',
+    'if ($contentLength -ge 0) { $expectedLen = $contentLength } elseif ($totalFromRange -ge $startAt) { $expectedLen = $totalFromRange - $startAt }',
+    '$totalLen = 0',
+    'if ($totalFromRange -gt 0) { $totalLen = $totalFromRange } elseif ($expectedLen -ge 0) { $totalLen = $startAt + $expectedLen }',
+    '$fs = $null',
+    '$src = $null',
+    '$errCode = 0',
+    "$errMsg = ''",
+    '$written = $startAt',
+    'try {',
+    '  $fs = [IO.File]::Open($dest, $mode, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)',
+    '  $src = $resp.GetResponseStream()',
+    '  $buf = New-Object byte[] 262144',
+    '  while (($n = $src.Read($buf, 0, $buf.Length)) -gt 0) {',
+    "    if ($written + $n -gt $maxBytes) { $errCode = 6; $errMsg = '更新包超过大小限制'; break }",
+    '    $fs.Write($buf, 0, $n)',
+    '    $written += $n',
+    '  }',
+    '  try { $fs.Flush() } catch {}',
+    "  if ($errCode -eq 0 -and $expectedLen -ge 0 -and $written -lt ($startAt + $expectedLen)) { $errCode = 4; $errMsg = '下载不完整 已接收 ' + $written + ' 字节' }",
+    "  if ($errCode -eq 0 -and $written -le 0) { $errCode = 8; $errMsg = '下载文件为空' }",
+    '} catch {',
+    '  if ($errCode -eq 0) { $errCode = 4; $errMsg = $_.Exception.Message }',
+    '} finally {',
+    '  if ($src) { try { $src.Close() } catch {} }',
+    '  if ($fs) { try { $fs.Close() } catch {} }',
+    '  if ($resp) { try { $resp.Close() } catch {} }',
+    '}',
+    "[Console]::Out.WriteLine('__FINALURL__' + $url)",
+    "[Console]::Out.WriteLine('__RESULT__' + $startAt + '|' + $written + '|' + $totalLen)",
+    'if ($errCode -ne 0) { [Console]::Error.WriteLine($errMsg) }',
+    'exit $errCode',
+  ].join('\n');
+}
+
+// 解释 downloadUrlToFilePowerShell 子进程退出结果。
+// 关键：只有完整下载（0 或合法的 416=3）才算 ok；中途断流即使多写了字节也返回
+// ok:false 且 deleteFile:false，由上层按断点续传重试，绝不把半截文件送进校验后假装成功。
+function interpretPowerShellDownloadResult(input) {
+  const info = input || {};
+  const code = Number(info.code);
+  const size = Math.max(0, Number(info.size) || 0);
+  const maxBytes = Number(info.maxBytes) || 500 * 1024 * 1024;
+  const stdout = String(info.stdout || '');
+  const detail = String(info.stderr || '').trim().slice(0, 300);
+  const finalUrl = (/__FINALURL__(\S+)/.exec(stdout) || [])[1] || '';
+  if (finalUrl && !validateAssetUrl(finalUrl)) {
+    return { ok: false, deleteFile: true, fatal: true, error: '下载重定向的最终地址不在允许的白名单: ' + finalUrl };
+  }
+  if (code === 6 || size > maxBytes) {
+    return { ok: false, deleteFile: true, error: '更新包超过大小限制' };
+  }
+  if (code === 7) {
+    return { ok: false, deleteFile: true, error: detail || '续传位置不匹配 已丢弃重下' };
+  }
+  if (code === 8 || (code === 0 && size <= 0)) {
+    return { ok: false, deleteFile: true, error: '下载文件为空' };
+  }
+  if (code === 0 || code === 3) {
+    const match = /__RESULT__(\d+)\|(\d+)\|(\d+)/.exec(stdout);
+    const startAt = match ? Number(match[1]) : 0;
+    const totalLen = match ? Number(match[3]) : 0;
+    return {
+      ok: true,
+      size,
+      totalBytes: totalLen > 0 ? totalLen : size,
+      resumed: code === 3 || startAt > 0,
+      finalUrl: finalUrl || null,
+    };
+  }
+  const base = '系统证书链下载失败 code=' + code + (detail ? ' ' + detail : '');
+  return { ok: false, deleteFile: false, error: size > 0 ? base + ' 已保留部分字节可续传' : base };
+}
+
+// 元数据请求（Releases API）走系统证书链：与 httpsGet 一样返回 { status, body, headers }，
+// 非 2xx 和 3xx 都不在 PowerShell 层吞掉（这样 404 冷却不失效、302 交给 JS 白名单逐跳跟）。
+// 正文用原始字节 Base64 回传，彻底避开 Windows 控制台编码与换行转换。
+function buildPowerShellGetScript(options) {
+  const opts = options || {};
+  const timeoutMs = Math.max(5000, Math.floor(Number(opts.timeoutMs) || 10000));
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    "$ProgressPreference = 'SilentlyContinue'",
+    '[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12',
+    `$url = ${quotePowerShell(opts.url)}`,
+    '  $req = [Net.HttpWebRequest]::Create($url)',
+    "  $req.Method = 'GET'",
+    `  $req.UserAgent = ${quotePowerShell(opts.userAgent || 'WorkDaddy')}`,
+    "  $req.Accept = 'application/vnd.github+json'",
+    `  $req.Timeout = ${timeoutMs}`,
+    `  $req.ReadWriteTimeout = ${timeoutMs}`,
+    '  $req.AllowAutoRedirect = $false',
+    '  $resp = $null',
+    '  $src = $null',
+    '  $ms = $null',
+    '  try {',
+    '    try { $resp = $req.GetResponse() } catch {',
+    '      $r = $_.Exception.Response',
+    '      if (-not $r -and $_.Exception.InnerException) { $r = $_.Exception.InnerException.Response }',
+    '      if (-not $r) { [Console]::Error.WriteLine($_.Exception.Message); exit 4 }',
+    '      $resp = $r',
+    '    }',
+    '    $code = [int]$resp.StatusCode',
+    "    $loc = [string]$resp.Headers['Location']",
+    '    $ms = New-Object IO.MemoryStream',
+    '    $src = $resp.GetResponseStream()',
+    '    $buf = New-Object byte[] 65536',
+    '    $readTotal = 0',
+    '    $tooBig = $false',
+    '    while (($n = $src.Read($buf, 0, $buf.Length)) -gt 0) {',
+    '      $readTotal += $n',
+    "      if ($readTotal -gt 16777216) { $tooBig = $true; break }",
+    '      $ms.Write($buf, 0, $n)',
+    '    }',
+    "    if ($tooBig) { [Console]::Error.WriteLine('响应体过大'); exit 6 }",
+    '    $b64 = [Convert]::ToBase64String($ms.ToArray())',
+    '    [Console]::Out.Write(\'__STATUS__\' + $code + "`n")',
+    '    if (-not [string]::IsNullOrEmpty($loc)) { [Console]::Out.Write(\'__LOCATION__\' + $loc + "`n") }',
+    "    [Console]::Out.Write('__BODY__' + $b64)",
+    '    exit 0',
+    '  } finally {',
+    '    if ($src) { try { $src.Close() } catch {} }',
+    '    if ($ms) { try { $ms.Close() } catch {} }',
+    '    if ($resp) { try { $resp.Close() } catch {} }',
+    '  }',
+  ].join('\n');
+}
+
+function parsePowerShellGetOutput(code, stdout, stderr) {
+  if (Number(code) !== 0) {
+    return { error: new Error('系统证书链请求失败: ' + String(stderr || '').trim().slice(0, 200)) };
+  }
+  let status = 0;
+  let location = '';
+  let bodyB64 = null;
+  for (const line of String(stdout || '').split(/\r?\n/)) {
+    if (line.startsWith('__STATUS__')) status = Number(line.slice('__STATUS__'.length));
+    else if (line.startsWith('__LOCATION__')) location = line.slice('__LOCATION__'.length);
+    else if (line.startsWith('__BODY__')) bodyB64 = line.slice('__BODY__'.length);
+  }
+  if (!Number.isFinite(status) || status <= 0 || bodyB64 === null) {
+    return { error: new Error('系统证书链响应格式无效') };
+  }
+  return {
+    status,
+    body: Buffer.from(bodyB64, 'base64').toString('utf8'),
+    headers: location ? { location } : {},
+  };
 }
 
 // Windows 更新尝试的统一契约。daemon、面板与独立更新脚本都以此为准：
@@ -568,6 +839,12 @@ module.exports = {
   parseChecksums,
   verifySha256,
   validateAssetUrl,
+  isAllowedAssetHost,
+  quotePowerShell,
+  buildPowerShellDownloadScript,
+  interpretPowerShellDownloadResult,
+  buildPowerShellGetScript,
+  parsePowerShellGetOutput,
   createUpdateAttempt,
   transitionUpdateAttempt,
   classifyUpdateFailure,
