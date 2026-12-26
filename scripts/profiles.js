@@ -430,6 +430,7 @@ const BUILD_RUNTIME_FILES = [
   'lib.js', 'platform.js', 'profiles.js', 'workbuddy-target.js', 'cdp-targets.js',
   'sentry-report.js', 'usage-report.js', 'update-service.js', 'watchdog.js',
   'codebuddy-cli-bridge.js', 'codebuddy-cli-plugin-install.js',
+  'package-cleanup.js',
   'install.sh', 'relaunch-with-cdp.sh', 'uninstall.sh', 'apply-update.sh',
 ];
 

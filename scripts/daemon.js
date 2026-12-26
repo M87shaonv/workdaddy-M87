@@ -19026,6 +19026,28 @@ function scheduleOfficialAlignmentAfterStartup() {
   if (timer.unref) timer.unref();
 }
 
+// #138 启动后兜底清理：daemon 复用安装目录内的旧 apply-update.ps1 跑轻量更新时，
+// 旧脚本本身没有清理逻辑；新 daemon 启动并对外服务后再做同一份幂等清理。
+// 延迟 20 秒避开安装脚本 verify 窗口，绝不阻塞 /api/status 就绪验证；失败只记日志。
+function schedulePackageCleanupAfterStartup() {
+  if (!IS_WIN) return;
+  const timer = setTimeout(() => {
+    Promise.resolve().then(async () => {
+      const { cleanupStalePackageFiles } = require('./package-cleanup.js');
+      return cleanupStalePackageFiles({
+        appDir: WORKDADDY_DIR_WIN,
+        dataDir: DATA_DIR,
+        mode: 'startup',
+        currentVersion: DAEMON_VERSION,
+        logger: (line) => log(line),
+      });
+    }).catch((error) => {
+      try { log('[cleanup] 启动后旧脚本清理异常已忽略: ' + String(error && error.message || error)); } catch (_) {}
+    });
+  }, 20000);
+  if (timer.unref) timer.unref();
+}
+
 function accountBackupFile(uid) {
   const value = String(uid || '').trim();
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(value)) {
@@ -30642,6 +30664,7 @@ function startServer() {
       writeUiPortFile(port);
       log(`[http] Web 界面: http://${HOST}:${port}  (数据目录: ${DATA_DIR})`);
       scheduleOfficialAlignmentAfterStartup();
+      schedulePackageCleanupAfterStartup();
     });
   };
   tryListen(0);

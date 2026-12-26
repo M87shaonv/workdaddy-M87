@@ -519,7 +519,19 @@ function Rollback-RuntimePatch {
         if ($destDir -and -not (Test-Path -LiteralPath $destDir)) {
           New-Item -ItemType Directory -Force -Path $destDir | Out-Null
         }
-        Copy-Item -LiteralPath $_.FullName -Destination $dest -Force -ErrorAction Stop
+        # 刚替换/回滚时文件句柄释放可能有几秒延迟：每个文件独立重试，避免一个瞬时锁
+        # 让整次回滚半途而废。被清理工具备份进 $oldDir\scripts 的旧残留文件也会在这里一并恢复。
+        $restored = $false
+        for ($restoreTry = 0; $restoreTry -lt 8; $restoreTry++) {
+          try {
+            Copy-Item -LiteralPath $_.FullName -Destination $dest -Force -ErrorAction Stop
+            $restored = $true
+            break
+          } catch {
+            Start-Sleep -Milliseconds (300 * ($restoreTry + 1))
+          }
+        }
+        if (-not $restored) { throw "回滚恢复文件失败: $rel" }
       }
     }
     $createdFile = Join-Path $BackupDir 'created-files.txt'
@@ -548,6 +560,38 @@ function Rollback-RuntimePatch {
   } catch {
     Write-ApplyLog "轻量更新回滚失败: $($_.Exception.Message)"
     return $false
+  }
+}
+
+# 清理「不在新包 package-manifest.json 里的旧包文件」（#138）。
+# 逻辑集中在 scripts/package-cleanup.js（先备份再删、只删旧清单与新清单的差集、排除 runtime/ 与根目录
+# 启动/更新脚本）；清理失败只记日志绝不 throw，避免一个残留文件把整次更新拖进回滚。
+function Invoke-PackageScriptCleanup {
+  param(
+    [Parameter(Mandatory = $true)][string]$Mode,
+    [string]$PreviousManifestPath = '',
+    [string]$BackupScriptsDir = '',
+    [switch]$NoBackup
+  )
+  try {
+    $nodeExe = Join-Path $AppDir 'scripts\runtime\node\node.exe'
+    $cleanupJs = Join-Path $AppDir 'scripts\package-cleanup.js'
+    if (-not (Test-Path -LiteralPath $nodeExe -PathType Leaf) -or -not (Test-Path -LiteralPath $cleanupJs -PathType Leaf)) {
+      Write-ApplyLog '旧脚本清理跳过：内置 node 或 package-cleanup.js 不存在'
+      return
+    }
+    $cleanupArgs = @($cleanupJs, '--app-dir', $AppDir, '--data-dir', $DataDir, '--mode', $Mode)
+    if ($PreviousManifestPath -and (Test-Path -LiteralPath $PreviousManifestPath -PathType Leaf)) {
+      $cleanupArgs += @('--previous-manifest', $PreviousManifestPath)
+    }
+    if ($BackupScriptsDir) { $cleanupArgs += @('--backup-scripts-dir', $BackupScriptsDir) }
+    if ($NoBackup) { $cleanupArgs += '--no-backup' }
+    $output = & $nodeExe $cleanupJs @cleanupArgs
+    $exitCode = $LASTEXITCODE
+    foreach ($line in @($output)) { if ($line) { Write-ApplyLog ([string]$line) } }
+    if ($exitCode -ne 0) { Write-ApplyLog "旧脚本清理返回非零退出码 code=$exitCode（已忽略，不影响更新）" }
+  } catch {
+    Write-ApplyLog "旧脚本清理异常已忽略（不影响更新）: $($_.Exception.Message)"
   }
 }
 
@@ -606,6 +650,9 @@ try {
     }
     Set-ApplyStage 'install'
     Invoke-ApplySetupInstaller -Package $SrcPackage -TargetDir $AppDir -LogDir $LogDir
+    # Setup.exe 只覆盖同名文件，不删旧脚本；$oldDir 已在安装前完整备份整个 AppDir，
+    # 回滚时 Rollback-App 会把被清理的旧文件连同其它文件一起恢复。
+    Invoke-PackageScriptCleanup -Mode 'full' -PreviousManifestPath (Join-Path $oldDir 'scripts\package-manifest.json') -NoBackup
     Set-ApplyStage 'copy'
     $sourceDaemonVersion = $packageVersion
     $sourceBuildId = ''
@@ -679,6 +726,13 @@ try {
     }
     Set-ApplyStage 'backup'
     New-Item -ItemType Directory -Force -Path $oldDir | Out-Null
+    # 旧 package-manifest.json 会在替换时被新包覆盖；先另存到 $oldDir 根下（不在 scripts/ 下，
+    # 因此回滚恢复时不会被拷回 AppDir），供清理器准确知道上一个版本管理过哪些文件。
+    $previousManifestTarget = Join-Path $targetScripts 'package-manifest.json'
+    $savedPreviousManifest = Join-Path $oldDir 'previous-package-manifest.json'
+    if (Test-Path -LiteralPath $previousManifestTarget -PathType Leaf) {
+      Copy-Item -LiteralPath $previousManifestTarget -Destination $savedPreviousManifest -Force -ErrorAction SilentlyContinue
+    }
     $createdFiles = New-Object System.Collections.Generic.List[string]
     $copyFiles = @()
     foreach ($relWithPrefix in $runtimeEntries) {
@@ -725,6 +779,9 @@ try {
       if (-not $copied) { throw "轻量更新写入文件失败: $($item.Target)" }
     }
     Write-ApplyLog "轻量更新已替换 scripts 文件数=$($copyFiles.Count)"
+    # 删除前被清文件会备份到 $oldDir\scripts\<相对路径>；若后续重启/版本验证失败，
+    # Rollback-RuntimePatch 会把 $oldDir\scripts 下所有文件拷回安装目录，自动把旧脚本恢复。
+    Invoke-PackageScriptCleanup -Mode 'runtime' -PreviousManifestPath $savedPreviousManifest -BackupScriptsDir (Join-Path $oldDir 'scripts')
   } else {
     Set-ApplyStage 'backup'
   # 上一次留下的 .old 可能才是唯一完整的一份（上次在 Move 之后崩溃），
