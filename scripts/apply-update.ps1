@@ -512,8 +512,16 @@ function Rollback-RuntimePatch {
     $scriptsTarget = Join-Path $TargetDir 'scripts'
     $backupScripts = Join-Path $BackupDir 'scripts'
     if (Test-Path -LiteralPath $backupScripts) {
-      Get-ChildItem -LiteralPath $backupScripts -Recurse -File | ForEach-Object {
-        $rel = $_.FullName.Substring($backupScripts.Length).TrimStart('\')
+      # 统一取规范后的根目录：调用方可能传入 8.3 短路径或含 . / .. 的路径，
+      # 子项 FullName 是规范长路径，直接按原字符串长度截断会得到错误的相对路径。
+      $backupScriptsRoot = (Get-Item -LiteralPath $backupScripts -ErrorAction Stop).FullName.TrimEnd('\')
+      $backupPrefix = $backupScriptsRoot + '\'
+      Get-ChildItem -LiteralPath $backupScriptsRoot -Recurse -File | ForEach-Object {
+        $fullPath = $_.FullName
+        if (-not $fullPath.StartsWith($backupPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+          throw "回滚备份路径解析失败: $fullPath"
+        }
+        $rel = $fullPath.Substring($backupPrefix.Length)
         $dest = Join-Path $scriptsTarget $rel
         $destDir = Split-Path -Parent $dest
         if ($destDir -and -not (Test-Path -LiteralPath $destDir)) {

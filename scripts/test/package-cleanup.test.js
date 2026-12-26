@@ -185,6 +185,9 @@ test('真实 PowerShell 桥接（Invoke-PackageScriptCleanup + Rollback-RuntimeP
   const dataDir = path.join(sandboxRoot, 'data');
   const oldDir = appDir + '.old-runtime';
   const scripts = path.join(appDir, 'scripts');
+  // 回滚时 BackupDir 可能不是规范路径（8.3 短路径或含 . / ..），内部必须自行规范化后再算相对路径。
+  fs.mkdirSync(path.join(sandboxRoot, 'alias'), { recursive: true });
+  const nonCanonicalBackupDir = path.join(sandboxRoot, 'alias') + '\\..\\app with spaces.old-runtime';
 
   // 造一个 5.2.0.20 旧安装目录：daemon.js 为旧版、有 account-bridge.js、有旧清单。
   writeFile(appDir, 'scripts/daemon.js', "const DAEMON_VERSION = '5.2.0.20';\nconst DAEMON_BUILD_ID = 'old-build';");
@@ -226,7 +229,7 @@ test('真实 PowerShell 桥接（Invoke-PackageScriptCleanup + Rollback-RuntimeP
     `Invoke-PackageScriptCleanup -Mode 'runtime' -PreviousManifestPath ${psQuote(path.join(oldDir, 'previous-package-manifest.json'))} -BackupScriptsDir ${psQuote(path.join(oldDir, 'scripts'))}`,
     `$afterCleanup = [ordered]@{ accountBridge = (Test-Path -LiteralPath ${psQuote(path.join(scripts, 'account-bridge.js'))}); oldModule = (Test-Path -LiteralPath ${psQuote(path.join(scripts, 'old-module.js'))}); userFile = (Test-Path -LiteralPath ${psQuote(path.join(scripts, 'my-user-file.js'))}); daemon21 = ([bool]((Get-Content -LiteralPath ${psQuote(path.join(scripts, 'daemon.js'))} -Raw) -match '5\\.2\\.0\\.21')) }`,
     // 模拟应用新版后 verify 失败触发回滚。
-    `$rolledBack = Rollback-RuntimePatch -BackupDir ${psQuote(oldDir)} -TargetDir ${psQuote(appDir)} -OldVersion '5.2.0.20' -OldBuildId 'old-build'`,
+    `$rolledBack = Rollback-RuntimePatch -BackupDir ${psQuote(nonCanonicalBackupDir)} -TargetDir ${psQuote(appDir)} -OldVersion '5.2.0.20' -OldBuildId 'old-build'`,
     `$afterRollback = [ordered]@{ rollbackOk = [bool]$rolledBack; accountBridge = [string](Get-Content -LiteralPath ${psQuote(path.join(scripts, 'account-bridge.js'))} -Raw -ErrorAction SilentlyContinue); oldModule = [string](Get-Content -LiteralPath ${psQuote(path.join(scripts, 'old-module.js'))} -Raw -ErrorAction SilentlyContinue); daemonOld = ([bool]((Get-Content -LiteralPath ${psQuote(path.join(scripts, 'daemon.js'))} -Raw) -match '5\\.2\\.0\\.20')); brandNewRemoved = (-not (Test-Path -LiteralPath ${psQuote(path.join(scripts, 'brand-new.js'))})); userStillThere = (Test-Path -LiteralPath ${psQuote(path.join(scripts, 'my-user-file.js'))}) }`,
     'Write-Output ("RESULT=" + (@{ afterCleanup = $afterCleanup; afterRollback = $afterRollback } | ConvertTo-Json -Compress))',
   ].join('\r\n');
