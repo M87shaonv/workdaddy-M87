@@ -612,6 +612,32 @@ if [ -n "$NON_ASCII_PATHS" ]; then
   exit 3
 fi
 echo "==> 非 ASCII 文件名守护通过"
+# 3.3.6) 生成 scripts/package-manifest.json：记录本版完整包 scripts/ 下所有包管理文件（POSIX 相对路径）。
+#        升级清理（apply-update.ps1 / 启动后兜底）据此计算「旧清单有、新清单没有」的差集，只清理包管理文件，
+#        不碰用户自行放置的文件；runtime zip 也会带上它（内容基于完整包清单，保留文件同样受保护）。
+node - "$(winpath "$STAGE")" <<'NODE'
+const fs = require('fs');
+const path = require('path');
+const stage = process.argv[2];
+const scriptsDir = path.join(stage, 'scripts');
+const manifestName = 'package-manifest.json';
+const files = [];
+(function walk(dir) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) walk(full);
+    else if (entry.isFile()) {
+      const rel = path.relative(scriptsDir, full).replace(/\\/g, '/');
+      if (rel !== manifestName) files.push(rel);
+    }
+  }
+})(scriptsDir);
+files.sort();
+const out = path.join(scriptsDir, manifestName);
+fs.writeFileSync(out, JSON.stringify({ schema: 1, files }, null, 2) + '\n', 'utf8');
+if (!fs.statSync(out).size) throw new Error('package-manifest.json 写入为空');
+console.log('==> 包文件清单已生成: scripts/package-manifest.json (' + files.length + ' files)');
+NODE
 # 3.4) 打包：优先使用 Python zipfile，确保 Windows 条目编码稳定。
 #      macOS 自带 zip 会把非 ASCII 文件名按本地代码页写入，Windows/Python 解压后会出现乱码。
 if [ -n "$PYTHON_BIN" ]; then

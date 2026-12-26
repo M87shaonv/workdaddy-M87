@@ -6,7 +6,7 @@
 
 - **仓库**：[M87shaonv/workdaddy-M87](https://github.com/M87shaonv/workdaddy-M87)
 - **镜像**：[M87monster/workdaddy-M87](https://gitee.com/M87monster/workdaddy-M87)
-- 当前版本：`5.2.0.20`，`DAEMON_BUILD_ID = release-5.2.0.20-official-space-groups`
+- 当前版本：`5.2.0.21`，`DAEMON_BUILD_ID = release-5.2.0.21-update-download-fixes`
 - **产品标识**：WorkDaddy 为 `workbuddy-cn`，WorkDaddy AI 为 `workbuddy-ai`，CodeDaddy CN 为 `codebuddy-cn`，CodeDaddy 为 `codebuddy-intl`
 - **适配客户端**：WorkBuddy、WorkBuddy AI、WorkBuddy Code CN（IDE 1.122.1 / genie 5.1.0）、WorkBuddy Code
 - **支持平台**：Windows 10/11、macOS 11+、Linux amd64 / arm64
@@ -166,7 +166,7 @@ node --test --test-timeout=120000 scripts/test/*.test.js
 
 ```powershell
 powershell -File scripts/build-windows-native.ps1
-powershell -File scripts/build-win-release.ps1 -Version 5.2.0.20
+powershell -File scripts/build-win-release.ps1 -Version 5.2.0.21
 ```
 
 **单产品与其它平台构建**：
@@ -177,4 +177,4 @@ bash scripts/build-linux-deb.sh
 bash scripts/build-mac-dmg.sh
 ```
 
-发布说明写在 `docs/releases/v<版本>.md`，包含更新与修复两节。双击 `Publish-Gitee.cmd` 可本地构建并发布 Gitee 发行版。
+发布说明写在 `docs/releases/v<版本>.md`，包含更新与修复两节，可在末尾附加安全警告。双击 `Publish-Gitee.cmd` 可本地构建并发布 Gitee 发行版。

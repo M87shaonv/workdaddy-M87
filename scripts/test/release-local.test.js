@@ -113,6 +113,16 @@ test('合规说明文件被采用，validateReleaseNotes 校验标题与板块',
   assert.equal(invalid.ok, false);
   assert.ok(invalid.errors.some((e) => e.includes('标题')));
 });
+test('安全警告可作为末尾二级板块附加在修复之后', () => {
+  const withWarn = '# v5.2.0.12\n\n## 更新\n\n- 新增能力\n\n## 修复\n\n- 修复问题\n\n## 安全警告\n\n- 请勿运行来源不明的脚本\n';
+  assert.deepEqual(validateReleaseNotes(withWarn, '5.2.0.12'), { ok: true, errors: [] });
+  for (const content of [
+    '# v5.2.0.12\n\n## 更新\n\n- 内容\n\n## 安全警告\n\n- 顺序不对\n\n## 修复\n\n- 内容',
+    '# v5.2.0.12\n\n## 更新\n\n- 内容\n\n## 修复\n\n- 内容\n\n## 安全警告\n\n- 内容\n\n## 安全警告\n\n- 重复板块',
+  ]) {
+    assert.equal(validateReleaseNotes(content, '5.2.0.12').ok, false, '顺序错误或重复的安全警告板块必须拒绝');
+  }
+});
 test('格式不合规的说明文件被拒绝', (t) => {
   const root = tempRoot(t);
   const cases = [

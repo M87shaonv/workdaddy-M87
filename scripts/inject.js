@@ -4673,7 +4673,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     "请选择有效的执行日期和时间": "Choose a valid date and time",
     "每月日期必须是 1–31": "Day of month must be 1\u201331",
     '产物索引已变化 请重试同步': 'Artifact index changed; retry synchronization', '已到期': 'Expired', ' 个未获取余额': ' balances unavailable', ' 个不限量': ' unlimited', '无效的账号排序设置': 'Invalid account order settings', '产物索引超过 16MB 未覆盖目标索引': 'Artifact index exceeds 16MB; target index was preserved', '产物索引格式不受支持': 'Unsupported artifact index format', '积分汇总': 'Credit summary', '更多账号设置': 'More account settings', '积分到期分布': 'Credit expiry distribution', '剩余天数 积分': 'Days left · Credits', '按剩余天数汇总积分': 'Credits by days remaining', '未知有效期': 'Unknown expiry', '暂无可汇总积分': 'No credits to summarize', '拖拽调整顺序 也可聚焦拖拽按钮后按 ↑ ↓ 调整 新增账号排在最后': 'Drag to reorder, or focus a handle and press ↑ ↓. New accounts appear last.', '拖拽排序 或按上下方向键调整': 'Drag or use arrow keys to reorder', '调整账号顺序': 'Reorder account', '固定账号顺序': 'Fixed account order', '保存排序失败': 'Failed to save order', '暂无账号': 'No accounts', '{n} 个账号': '{n} accounts', '{n} 个未获取余额': '{n} balances unavailable', '{n} 个不限量': '{n} unlimited', '今日未签到': 'Not checked in today', '浅色': 'Light', '深色': 'Dark', '更多': 'More', '汇总': 'Summary', '账号排序': 'Account order', '按积分临近时间': 'Nearest credit expiry', '固定顺序': 'Fixed order', '今日签到': 'Daily check-in', '今日已签到': 'Checked in today', '今日尚未签到': 'Not checked in today', '已签': 'Checked in', '未签': 'Not checked in', '已签到': 'Checked in', '未签到': 'Not checked in', '读取中': 'Loading', '正在读取签到状态': 'Reading check-in status', '读取失败': 'Read failed', '账号凭据不可读 请重新登录': 'Account credential is unreadable. Sign in again.', '积分明细': 'Credit details', '鼠标悬浮显示积分明细': 'Show credit details on hover', '鼠标悬浮在账号卡片上时显示的内容': 'What to show when hovering an account card', '连登 ': 'Streak ', '客户端加载': 'Client loaded', '打开面板': 'Panel opened', '事件触发 可多选': 'Event triggers (select any)', '定时间隔 分钟': 'Interval (minutes)', '定时': 'Scheduled', '每 ': 'Every ', '定时间隔必须是 1–10080 分钟的整数': 'Interval must be an integer from 1 to 10080 minutes', '不支持的面板事件': 'Unsupported panel event', '无签到活动': 'No check-in activity', '登录身份过期': 'Login expired', '刚刚': 'Just now', '分钟前': ' minutes ago', '小时前': ' hours ago', '天前': ' days ago',
-    '发现新版本': 'New version available', '立即更新': 'Update now', '有新版本可用 点击更新': 'A new version is available. Click Update.', '有新版': 'New version', '新版': 'New version', '更新': 'Update', '任务已更新': 'Task updated', '更新自动化任务': 'Update automation task?', '确认用公开仓库中的新版覆盖本地任务': 'Replace the local task with the newer public version?', '覆盖': 'Replace', '用量统计会随会话完成逐步更新': 'Usage totals update as sessions finish.', '下载中': 'Downloading…', '正在打开': 'Opening…', '安装程序已打开': 'Installer opened', '打开安装程序': 'Open installer', '安装中': 'Installing…', '重启中': 'Restarting…', '已完成': 'Completed', '重试更新': 'Retry update',
+    '发现新版本': 'New version available', '立即更新': 'Update now', '有新版本可用 点击更新': 'A new version is available. Click Update.', '有新版': 'New version', '新版': 'New version', '更新': 'Update', '任务已更新': 'Task updated', '更新自动化任务': 'Update automation task?', '确认用公开仓库中的新版覆盖本地任务': 'Replace the local task with the newer public version?', '覆盖': 'Replace', '用量统计会随会话完成逐步更新': 'Usage totals update as sessions finish.', '下载中': 'Downloading…', '正在打开': 'Opening…', '安装程序已打开': 'Installer opened', '打开安装程序': 'Open installer', '安装中': 'Installing…', '重启中': 'Restarting…', '已完成': 'Completed', '重试更新': 'Retry update', '手动下载': 'Manual download', '无法打开发布页': 'Could not open release page', '自动下载失败 可点手动下载从发布页获取安装包': 'Automatic download failed. Use Manual download to get the installer from the release page',
     '安全传输': 'Secure transfer', '选择内容': 'Select content', '选择账号': 'Select accounts', '选择目标账号': 'Select target account', '选择目标账号': 'Select a target account…', '密码': 'Password', '请输入密码': 'Enter password', '密码不能为空': 'Password cannot be empty', '请至少选择一项': 'Select at least one item', '处理中': 'Processing…', '新版文件请输入密码': 'Enter the password for the new file', '新版文件必须输入密码 旧版导出文件可留空': 'New files require a password; older exports may be left blank.',
     '多设备使用请各自官方登录 不要共用迁移导出': 'Sign in officially on each device. Do not share a migration export.',
     '导出方式': 'Export type', '含登录凭据': 'Includes sign-in credentials', '可多设备导入': 'Safe for multiple devices',
@@ -34762,6 +34762,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           '<div class="wbs-update-notes" id="wbs-update-notes"></div>' +
           '<div class="wbs-update-actions">' +
             '<button class="wbs-update-btn" id="wbs-update-btn" type="button">立即更新</button>' +
+            '<button class="wbs-update-manual-btn" id="wbs-update-manual-btn" type="button" style="display:none">手动下载</button>' +
           '</div>' +
           '<div class="wbs-update-progress" id="wbs-update-progress" style="display:none" role="status" aria-live="polite"></div>' +
           '<div class="wbs-update-bar" id="wbs-update-bar" style="display:none;height:6px;border-radius:3px;background:color-mix(in srgb,var(--wb-button-primary-bg,#1f1f1f) 22%,transparent);overflow:hidden;margin-top:8px"><i id="wbs-update-bar-fill" style="display:block;height:100%;width:0;border-radius:3px;background:var(--wb-button-primary-bg,#1f1f1f);transition:width .6s ease"></i></div>' +
@@ -34866,6 +34867,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       acRenderMonitorLogModal();
       var updateCheckBtn = aboutPane.querySelector('#wbs-update-check-btn');
       if (updateCheckBtn) updateCheckBtn.addEventListener('click', function () { checkForUpdate(true); });
+      var updateManualBtn = aboutPane.querySelector('#wbs-update-manual-btn');
+      if (updateManualBtn) updateManualBtn.addEventListener('click', openUpdateReleasePage);
       // 打开关于页不再强制打上游：daemon 侧有 6 小时缓存，面板反复开关只复用结果。
       // 只有用户主动点「检查更新」才 force=1。
       checkForUpdate(false);
@@ -35365,6 +35368,150 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
       return (n / (1024 * 1024)).toFixed(1) + ' MB';
     }
+    // 更新说明来自 Release 正文的 Markdown：先整体转义再生成白名单标签，
+    // 支持标题、列表、加粗、斜体、删除线、行内代码、链接与代码块，避免直接把原始标记字符显示给用户。
+    function isUpdateNoteNoise(text) {
+      var t = String(text == null ? '' : text).trim();
+      if (!t) return true;
+      if (/^SHA-?256[:：]/i.test(t)) return true;
+      if (/^[a-f0-9]{64}\b/i.test(t)) return true;
+      if (/^https?:\/\//i.test(t)) return true;
+      if (/full changelog/i.test(t)) return true;
+      return false;
+    }
+    function renderUpdateNoteInline(raw) {
+      var text = String(raw == null ? '' : raw);
+      var parts = text.split(/(`+[^`\n]*`+)/);
+      var out = '';
+      for (var i = 0; i < parts.length; i++) {
+        var part = parts[i];
+        if (!part) continue;
+        if (i % 2 === 1 && /^`+[^`\n]*`+$/.test(part)) {
+          out += '<code class="wbs-update-notes-code">' + escAttr(part.replace(/^`+|`+$/g, '')) + '</code>';
+          continue;
+        }
+        var s = escAttr(part);
+        s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, function (_m, label, url) {
+          return '<a class="wbs-update-notes-link" href="' + url + '" target="_blank" rel="noopener noreferrer">' + label + '</a>';
+        });
+        s = s.replace(/\*\*([^*]+)\*\*/g, '<strong class="wbs-update-notes-strong">$1</strong>');
+        s = s.replace(/__([^_]+)__/g, '<strong class="wbs-update-notes-strong">$1</strong>');
+        s = s.replace(/~~([^~]+)~~/g, '<del>$1</del>');
+        s = s.replace(/(^|[\s(（])\*([^*\n]+)\*/g, '$1<em>$2</em>');
+        out += s;
+      }
+      return out;
+    }
+    function renderUpdateNotesHtml(notesText, metaLines) {
+      var lines = String(notesText == null ? '' : notesText).replace(/\r\n?/g, '\n').split('\n');
+      var html = [];
+      var meta = Array.isArray(metaLines) ? metaLines.filter(function (line) { return line; }) : [];
+      if (meta.length) {
+        html.push('<div class="wbs-update-notes-meta">' + meta.map(function (line) {
+          return '<div class="wbs-update-notes-meta-line">' + escAttr(line) + '</div>';
+        }).join('') + '</div>');
+      }
+      var paragraph = [];
+      var codeLines = [];
+      var inCode = false;
+      function flushParagraph() {
+        if (!paragraph.length) return;
+        html.push('<div class="wbs-update-notes-line">' + paragraph.map(renderUpdateNoteInline).join('<br>') + '</div>');
+        paragraph = [];
+      }
+      function flushCode() {
+        while (codeLines.length && !codeLines[codeLines.length - 1].trim()) codeLines.pop();
+        while (codeLines.length && !codeLines[0].trim()) codeLines.shift();
+        if (codeLines.length) html.push('<pre class="wbs-update-notes-pre">' + escAttr(codeLines.join('\n')) + '</pre>');
+        codeLines = [];
+      }
+      for (var i = 0; i < lines.length; i++) {
+        var rawLine = lines[i];
+        var line = rawLine.trim();
+        if (/^```/.test(line)) {
+          if (inCode) { flushCode(); inCode = false; } else { flushParagraph(); inCode = true; }
+          continue;
+        }
+        if (inCode) {
+          codeLines.push(rawLine.replace(/\s+$/, ''));
+          continue;
+        }
+        if (!line) {
+          flushParagraph();
+          continue;
+        }
+        if (/^([-*_])\1{2,}$/.test(line)) {
+          flushParagraph();
+          continue;
+        }
+        var heading = /^(#{1,6})\s+(.*)$/.exec(line);
+        if (heading) {
+          flushParagraph();
+          var headingText = heading[2].trim();
+          // 一级标题通常就是版本号，卡片标题已显示版本，不重复占一行。
+          if (heading[1].length === 1 && /^v?\d+(?:\.\d+)+$/i.test(headingText)) continue;
+          if (isUpdateNoteNoise(headingText)) continue;
+          var headingClass = 'wbs-update-notes-heading' + (/^(安全)?警告$/.test(headingText) ? ' wbs-update-notes-heading-warn' : '');
+          html.push('<div class="' + headingClass + '">' + renderUpdateNoteInline(headingText) + '</div>');
+          continue;
+        }
+        var bulletMatch = /^[-*+]\s+(.*)$/.exec(line);
+        if (bulletMatch) {
+          flushParagraph();
+          var itemText = bulletMatch[1].trim();
+          if (isUpdateNoteNoise(itemText)) continue;
+          html.push('<div class="wbs-update-notes-item">' + renderUpdateNoteInline(itemText) + '</div>');
+          continue;
+        }
+        var orderedMatch = /^(\d+)[.)]\s+(.*)$/.exec(line);
+        if (orderedMatch) {
+          flushParagraph();
+          var orderedText = orderedMatch[2].trim();
+          if (isUpdateNoteNoise(orderedText)) continue;
+          html.push('<div class="wbs-update-notes-item wbs-update-notes-ordered"><span class="wbs-update-notes-index">' + orderedMatch[1] + '.</span>' + renderUpdateNoteInline(orderedText) + '</div>');
+          continue;
+        }
+        var quoteMatch = /^>\s?(.*)$/.exec(line);
+        if (quoteMatch) {
+          flushParagraph();
+          if (isUpdateNoteNoise(quoteMatch[1])) continue;
+          html.push('<div class="wbs-update-notes-quote">' + renderUpdateNoteInline(quoteMatch[1]) + '</div>');
+          continue;
+        }
+        if (isUpdateNoteNoise(line)) continue;
+        paragraph.push(line);
+      }
+      if (inCode) flushCode();
+      flushParagraph();
+      return html.join('');
+    }
+    // 手动下载兜底：下载/校验/安装或检查失败时，一键用系统浏览器打开对应 Release 页。
+    // 只认 github.com / gitee.com 的 https 地址，避免把任意 URL 交给系统浏览器。
+    var DEFAULT_UPDATE_RELEASE_URL = 'https://gitee.com/M87monster/workdaddy-M87/releases';
+    var lastUpdateReleaseUrl = DEFAULT_UPDATE_RELEASE_URL;
+    function rememberUpdateReleaseUrl(value) {
+      if (typeof value !== 'string' || !value) return;
+      try {
+        var u = new URL(value);
+        if (u.protocol === 'https:' && (u.hostname === 'github.com' || u.hostname === 'gitee.com') &&
+            !u.username && !u.password && u.pathname.indexOf('/releases') !== -1) {
+          lastUpdateReleaseUrl = u.toString();
+        }
+      } catch (_) {}
+    }
+    function showUpdateManualButton(visible) {
+      var manualBtn = aboutPane && aboutPane.querySelector('#wbs-update-manual-btn');
+      if (manualBtn) manualBtn.style.display = visible ? '' : 'none';
+    }
+    function openUpdateReleasePage() {
+      api('/api/open-url', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ url: lastUpdateReleaseUrl }),
+      }).catch(function (error) {
+        try { toast(error.message || '无法打开发布页', true, root); } catch (_) {}
+      });
+    }
     function showUpdateCheckFailure(message) {
       if (!aboutPane) return;
       var card = aboutPane.querySelector('#wbs-update-card');
@@ -35376,6 +35523,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (notes) notes.textContent = message || '无法连接更新服务器';
       var btn = aboutPane.querySelector('#wbs-update-btn');
       if (btn) btn.style.display = 'none';
+      showUpdateManualButton(true);
     }
     var lastUpdateCheckAt = 0;
     // 更新流程的三个跨次状态：轮询定时器单例（防止重复点击叠出多个 interval）、
@@ -35433,6 +35581,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (!pending || !aboutPane) return;
       api('/api/update-status').then(function (s) {
         if (!s || !s.ok) return;
+        rememberUpdateReleaseUrl(s.releaseUrl);
         var card = aboutPane.querySelector('#wbs-update-card');
         var title = aboutPane.querySelector('#wbs-update-title');
         var notes = aboutPane.querySelector('#wbs-update-notes');
@@ -35441,6 +35590,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var prog = aboutPane.querySelector('#wbs-update-progress');
         function showInstalling(status) {
           if (card) card.style.display = '';
+          showUpdateManualButton(false);
           if (bar) bar.style.display = 'none';
           if (btn) { btn.style.display = ''; btn.disabled = true; btn.textContent = '安装中'; }
           if (title) title.textContent = '正在安装新版本';
@@ -35455,6 +35605,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           var timer = setInterval(function () {
             api('/api/update-status').then(function (st) {
               if (!st || !st.ok) return;
+              rememberUpdateReleaseUrl(st.releaseUrl);
               if (st.status === 'installing') {
                 if (prog) prog.textContent = (st.applyStage ? '当前阶段 ' + st.applyStage : '正在等待安装回执') + ' 已等待 ' + Math.round((Date.now() - attachedAt) / 1000) + ' 秒';
                 return;
@@ -35465,10 +35616,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                 if (title) title.textContent = '更新失败';
                 if (notes) notes.textContent = st.error || st.message || '安装失败 请查看更新日志';
                 if (btn) { btn.disabled = false; btn.textContent = '重新检查更新'; }
+                showUpdateManualButton(true);
                 return;
               }
               if (st.status === 'done' || updateServiceReplaced(st, pending)) {
                 clearUpdatePending();
+                showUpdateManualButton(false);
                 if (title) title.textContent = '更新完成';
                 if (notes) notes.textContent = '已升级到 v' + (st.version || '') + ' 当前运行的是新版本';
                 if (btn) btn.style.display = 'none';
@@ -35480,6 +35633,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         }
         if (s.status !== 'done' && !updateServiceReplaced(s, pending)) return;
         clearUpdatePending();
+        showUpdateManualButton(false);
         if (card) card.style.display = '';
         if (title) title.textContent = '更新完成';
         if (notes) notes.textContent = '已升级到 v' + (s.version || '') + ' 当前运行的是新版本';
@@ -35508,6 +35662,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (checkStatus) checkStatus.textContent = '正在检查更新';
       api('/api/update-check' + (force ? '?force=1' : '')).then(function (d) {
         finishCheck();
+        rememberUpdateReleaseUrl(d && d.releaseUrl);
         // 下载/安装进行中重开面板：不要重置更新卡片与按钮。否则「安装新版本」
         // 会被打回「立即更新」，用户再点一次就从 0 重新下载——这正是「一直在下载」
         // 的观感来源（面板每秒重建按钮 + 每开一次面板重下）。
@@ -35526,6 +35681,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           btn.textContent = '立即更新';
           btn.onclick = function () { startUpdate(); };
         }
+        showUpdateManualButton(!!(d && d.hasUpdate && d.status === 'error'));
         if (!d) {
           if (checkStatus) checkStatus.textContent = '检查更新失败';
           return;
@@ -35552,11 +35708,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         }
         var notes = aboutPane.querySelector('#wbs-update-notes');
         if (notes) {
-          var noteLines = (d.notes || '').split('\n').map(function (l) {
-            return l.trim().replace(/^[-*+]\s*/, '').replace(/^#+\s*/, '');
-          }).filter(function (l) {
-            return l && !/^SHA-?256[:：]/i.test(l) && !/^[a-f0-9]{64}\s/i.test(l) && !/^https?:\/\//i.test(l) && !/full changelog/i.test(l);
-          });
           var metaLines = [];
           var published = formatUpdateDate(d.publishedAt);
           if (published) metaLines.push('发布时间 ' + published);
@@ -35565,7 +35716,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           var sizeText = formatUpdateSize(d.assetSize);
           if (sizeText) assetMeta.push(sizeText);
           if (assetMeta.length) metaLines.push('安装包 ' + assetMeta.join(' '));
-          notes.textContent = metaLines.concat(noteLines).join('\n') || '有新版本可用 点击更新';
+          var notesHtml = renderUpdateNotesHtml(d.notes || '', metaLines);
+          if (notesHtml) {
+            notes.innerHTML = notesHtml;
+          } else {
+            notes.textContent = '有新版本可用 点击更新';
+          }
         }
       }).catch(function (e) {
         finishCheck();
@@ -35671,6 +35827,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       updateInProgress = true;
       btn.disabled = true;
       btn.textContent = '下载中';
+      showUpdateManualButton(false);
       var startBar = card.querySelector('#wbs-update-bar');
       var startBarFill = card.querySelector('#wbs-update-bar-fill');
       renderUpdateBar(startBar, startBarFill, 0, false);
@@ -35679,9 +35836,17 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (!d.ok) throw new Error(d.error || '下载失败');
         return pollUpdateProgress(prog, btn, card);
       }).catch(function (e) {
+        // 直接请求失败（未进入 pollUpdateProgress 的 settle）也必须释放进行中标记，
+        // 否则后续 checkForUpdate 永远认为更新进行中而不刷新卡片。
+        updateInProgress = false;
+        if (e && e.payload) rememberUpdateReleaseUrl(e.payload.releaseUrl);
         if (btn) { btn.disabled = false; btn.textContent = '重试更新'; }
+        showUpdateManualButton(true);
         var failure = formatUpdateFailure(e, '更新失败');
-        if (prog) appendUpdateLog(prog, failure);
+        if (prog) {
+          appendUpdateLog(prog, failure);
+          appendUpdateLog(prog, '自动下载失败 可点手动下载从发布页获取安装包');
+        }
         try { toast(failure, true, root); } catch (_) {}
       });
     }
@@ -35803,7 +35968,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           }
           api('/api/update-apply', { method: 'POST' }).then(function (r) {
             if (r && r.ok) { enterRebootWait(); }
-            else { settle(reject, new Error(formatUpdateFailure(r, '安装失败'))); }
+            else {
+              var applyError = new Error(formatUpdateFailure(r, '安装失败'));
+              applyError.payload = r || {};
+              settle(reject, applyError);
+            }
           }).catch(function (e2) {
             var msg = String((e2 && e2.message) || e2);
             // daemon 被安装脚本杀掉时，不同产品/传输层报的错不一样：
@@ -35856,6 +36025,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               var versionChanged = !!newVer && (!WBS_VERSION || WBS_VERSION.indexOf('__WBS_') === 0 || newVer !== WBS_VERSION);
               if (replaced || versionChanged) {
                 clearUpdatePending();
+                showUpdateManualButton(false);
                 renderUpdateBar(bar, barFill, 100, false);
                 appendUpdateLog(prog, (replaced && !versionChanged ? '服务已重启 ' : '已升级到 v' + newVer + ' ') + '更新完成');
                 if (btn) btn.textContent = '已完成';
@@ -46030,7 +46200,23 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // 版本说明逐条累积后很长：最多完整显示 10 行（12px × 1.6 × 10 = 192px），超出部分改为框内滚动，
     // 避免更新卡片把关于页其余内容一路顶下去。
     '.wbs-update-notes{font-size:12px;line-height:1.6;color:var(--wb-color-text-secondary,#666);white-space:pre-wrap;max-height:192px;overflow-y:auto;overscroll-behavior:contain;overflow-wrap:anywhere;padding-right:2px;scrollbar-width:thin;margin-bottom:10px}',
+    '.wbs-update-notes-meta{font-size:12px;line-height:1.5;color:var(--wb-icon-tertiary,#999);margin-bottom:6px}',
+    '.wbs-update-notes-heading{font-size:12px;font-weight:600;color:var(--wb-color-text-primary,#1f1f1f);margin:6px 0 3px}',
+    '.wbs-update-notes-heading:first-child{margin-top:0}',
+    '.wbs-update-notes-heading-warn{color:var(--wb-color-danger,#d4380d)}',
+    '.wbs-update-notes-item{position:relative;padding-left:11px;margin:2px 0}',
+    '.wbs-update-notes-item::before{content:"";position:absolute;left:2px;top:.62em;width:4px;height:4px;border-radius:50%;background:currentColor;opacity:.55}',
+    '.wbs-update-notes-ordered{padding-left:17px}',
+    '.wbs-update-notes-ordered::before{display:none}',
+    '.wbs-update-notes-index{position:absolute;left:0;font-variant-numeric:tabular-nums}',
+    '.wbs-update-notes-line{margin:2px 0}',
+    '.wbs-update-notes-quote{margin:3px 0;padding-left:8px;border-left:2px solid color-mix(in srgb,currentColor 25%,transparent)}',
+    '.wbs-update-notes-strong{font-weight:600;color:var(--wb-color-text-primary,#1f1f1f)}',
+    '.wbs-update-notes-code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;padding:0 3px;border-radius:4px;background:color-mix(in srgb,currentColor 10%,transparent)}',
+    '.wbs-update-notes-pre{margin:3px 0;padding:6px 8px;border-radius:6px;background:color-mix(in srgb,currentColor 8%,transparent);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}',
+    '.wbs-update-notes-link{color:inherit;text-decoration:underline;text-underline-offset:2px}',
     '.wbs-update-actions{display:flex;align-items:center;gap:10px;min-width:0}',
+    '.wbs-update-manual-btn{font-size:12px;line-height:1.5;font-weight:500;color:var(--wb-color-text-primary,#1f1f1f);background:var(--wb-color-bg-secondary,rgba(128,128,128,.12));border:1px solid color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 16%,transparent);padding:5px 12px;border-radius:8px;cursor:pointer;flex:none;white-space:nowrap}',
     '.wbs-update-btn{font-size:12px;font-weight:600;color:var(--wb-button-primary-fg,#fff);background:var(--wb-button-primary-bg,#1f1f1f);border:none;padding:6px 10px;border-radius:8px;cursor:pointer;transition:opacity .15s;flex:0 0 112px;min-width:112px;box-sizing:border-box;white-space:nowrap}',
     '.wbs-update-btn:hover{opacity:.85}',
     '.wbs-update-btn:disabled{opacity:.5;cursor:default}',

@@ -737,7 +737,9 @@ jobs:
             'scripts/runtime/node/node.exe',
             'scripts/node_modules/ws/package.json',
             'scripts/builtin/nebula/theme.json',
-            'scripts/profile-id.txt'
+            'scripts/profile-id.txt',
+            'scripts/package-cleanup.js',
+            'scripts/package-manifest.json'
           )
           $zips = @(Get-ChildItem -LiteralPath $dir -File -Filter "*-Portable-$version.zip")
           if ($zips.Count -ne 4) { throw "期望 4 个便携包（每个产品一个），实际 $($zips.Count) 个" }
@@ -777,7 +779,9 @@ jobs:
             'scripts/update-service.js',
             'scripts/node_modules/ws/package.json',
             'scripts/builtin/nebula/theme.json',
-            'scripts/profile-id.txt'
+            'scripts/profile-id.txt',
+            'scripts/package-cleanup.js',
+            'scripts/package-manifest.json'
           )
           foreach ($zip in $runtimeZips) {
             $prefix = $zip.Name -replace "-Runtime-$([regex]::Escape($version))\.zip$", ''

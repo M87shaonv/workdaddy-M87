@@ -7,9 +7,10 @@ const path = require('path');
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:\.\d+)?$/;
 const TITLE_PREFIX = '# v';
 const REQUIRED_SECTIONS = ['更新', '修复'];
+const OPTIONAL_SECTIONS = ['安全警告'];
 
-// 发布说明只接受一种格式：一级标题为版本号，其下依次且仅有「更新」「修复」两个二级板块。
-// 返回 { ok, errors }，供流水线与单测共用，避免格式约定散落在文档里无法强制。
+// 发布说明只接受一种格式：一级标题为版本号，其下依次包含「更新」「修复」两个二级板块，
+// 可在最后附加「安全警告」二级板块。返回 { ok, errors }，供流水线与单测共用。
 function validateReleaseNotes(text, version) {
   const errors = [];
   const lines = String(text).replace(/^\uFEFF/, '').split(/\r?\n/);
@@ -31,11 +32,13 @@ function validateReleaseNotes(text, version) {
       errors.push(`只允许一个一级标题「v${version}」`);
     }
     const secondLevel = headings.filter((h) => h.level === 2).map((h) => h.text);
-    if (
-      secondLevel.length !== REQUIRED_SECTIONS.length ||
-      secondLevel.some((name, index) => name !== REQUIRED_SECTIONS[index])
-    ) {
-      errors.push(`板块必须依次为「${REQUIRED_SECTIONS.join('」「')}」，且不能有其他二级板块`);
+    const expected = [...REQUIRED_SECTIONS, ...OPTIONAL_SECTIONS];
+    const requiredOk = secondLevel.length >= REQUIRED_SECTIONS.length &&
+      REQUIRED_SECTIONS.every((name, index) => secondLevel[index] === name);
+    const rest = secondLevel.slice(REQUIRED_SECTIONS.length);
+    const optionalOk = rest.every((name, index) => name === OPTIONAL_SECTIONS[index]);
+    if (!requiredOk || !optionalOk || secondLevel.length > expected.length) {
+      errors.push(`板块必须依次为「${REQUIRED_SECTIONS.join('」「')}」，可在最后附加「${OPTIONAL_SECTIONS.join('」「')}」，且不能有其他二级板块`);
     }
     if (headings.some((h) => h.level > 2)) {
       errors.push('不允许出现三级及更深的标题');

@@ -141,12 +141,36 @@ try {
   }
   $probeArchive = [IO.Compression.ZipFile]::OpenRead($runtimeTemp)
   try {
-    foreach ($requiredRuntime in @('scripts/daemon.js', 'scripts/inject.js', 'scripts/profiles.js', 'scripts/update-service.js', 'scripts/profile-id.txt')) {
+    foreach ($requiredRuntime in @('scripts/daemon.js', 'scripts/inject.js', 'scripts/profiles.js', 'scripts/update-service.js', 'scripts/profile-id.txt', 'scripts/package-cleanup.js', 'scripts/package-manifest.json')) {
       if (-not $probeArchive.GetEntry($requiredRuntime)) { throw "轻量更新包缺少 $requiredRuntime" }
     }
     if ($probeArchive.GetEntry('scripts/runtime/node/node.exe')) { throw '轻量更新包不能包含内置 Node 运行时' }
     if ($probeArchive.GetEntry('scripts/apply-update.ps1')) { throw '轻量更新包不能包含更新脚本自身' }
     if ($probeArchive.GetEntry('scripts/rcedit-x64.exe')) { throw '轻量更新包不能包含构建工具 exe' }
+    # 清单必须与轻量包实际条目严格一致（过滤保留项后集合相等）：清单漏项会导致升级清理把当前文件误判成旧残留。
+    $manifestEntry = $probeArchive.GetEntry('scripts/package-manifest.json')
+    $manifestReader = New-Object System.IO.StreamReader($manifestEntry.Open())
+    try { $manifestJson = $manifestReader.ReadToEnd() | ConvertFrom-Json } finally { $manifestReader.Close() }
+    if (-not $manifestJson -or [int]$manifestJson.schema -ne 1 -or -not $manifestJson.files) { throw 'package-manifest.json 格式无效' }
+    $manifestSet = @{}
+    foreach ($item in $manifestJson.files) { $manifestSet[[string]$item] = $true }
+    $expectedEntries = @{}
+    foreach ($key in $manifestSet.Keys) {
+      if ($key -match '(?i)^runtime(/|$)') { continue }
+      if ($key -notmatch '/' -and $key -match '(?i)\.(exe|ps1|cmd|vbs|ico)$') { continue }
+      $expectedEntries['scripts/' + $key] = $true
+    }
+    $expectedEntries['scripts/package-manifest.json'] = $true
+    $actualEntries = @{}
+    foreach ($entry in $probeArchive.Entries) {
+      $name = ([string]$entry.FullName) -replace '\\', '/'
+      if ($name.EndsWith('/')) { continue }
+      $actualEntries[$name] = $true
+      if (-not $expectedEntries.ContainsKey($name)) { throw "轻量更新包条目不在 package-manifest.json 预期集合中: $name" }
+    }
+    foreach ($expected in $expectedEntries.Keys) {
+      if (-not $actualEntries.ContainsKey($expected)) { throw "package-manifest.json 预期文件不在轻量包中: $expected" }
+    }
   } finally {
     $probeArchive.Dispose()
   }
