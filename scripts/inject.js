@@ -35368,6 +35368,123 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
       return (n / (1024 * 1024)).toFixed(1) + ' MB';
     }
+    // 更新说明来自 Release 正文的 Markdown：先整体转义再生成白名单标签，
+    // 支持标题、列表、加粗、斜体、删除线、行内代码、链接与代码块，避免直接把原始标记字符显示给用户。
+    function isUpdateNoteNoise(text) {
+      var t = String(text == null ? '' : text).trim();
+      if (!t) return true;
+      if (/^SHA-?256[:：]/i.test(t)) return true;
+      if (/^[a-f0-9]{64}\b/i.test(t)) return true;
+      if (/^https?:\/\//i.test(t)) return true;
+      if (/full changelog/i.test(t)) return true;
+      return false;
+    }
+    function renderUpdateNoteInline(raw) {
+      var text = String(raw == null ? '' : raw);
+      var parts = text.split(/(`+[^`\n]*`+)/);
+      var out = '';
+      for (var i = 0; i < parts.length; i++) {
+        var part = parts[i];
+        if (!part) continue;
+        if (i % 2 === 1 && /^`+[^`\n]*`+$/.test(part)) {
+          out += '<code class="wbs-update-notes-code">' + escAttr(part.replace(/^`+|`+$/g, '')) + '</code>';
+          continue;
+        }
+        var s = escAttr(part);
+        s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, function (_m, label, url) {
+          return '<a class="wbs-update-notes-link" href="' + url + '" target="_blank" rel="noopener noreferrer">' + label + '</a>';
+        });
+        s = s.replace(/\*\*([^*]+)\*\*/g, '<strong class="wbs-update-notes-strong">$1</strong>');
+        s = s.replace(/__([^_]+)__/g, '<strong class="wbs-update-notes-strong">$1</strong>');
+        s = s.replace(/~~([^~]+)~~/g, '<del>$1</del>');
+        s = s.replace(/(^|[\s(（])\*([^*\n]+)\*/g, '$1<em>$2</em>');
+        out += s;
+      }
+      return out;
+    }
+    function renderUpdateNotesHtml(notesText, metaLines) {
+      var lines = String(notesText == null ? '' : notesText).replace(/\r\n?/g, '\n').split('\n');
+      var html = [];
+      var meta = Array.isArray(metaLines) ? metaLines.filter(function (line) { return line; }) : [];
+      if (meta.length) {
+        html.push('<div class="wbs-update-notes-meta">' + meta.map(function (line) {
+          return '<div class="wbs-update-notes-meta-line">' + escAttr(line) + '</div>';
+        }).join('') + '</div>');
+      }
+      var paragraph = [];
+      var codeLines = [];
+      var inCode = false;
+      function flushParagraph() {
+        if (!paragraph.length) return;
+        html.push('<div class="wbs-update-notes-line">' + paragraph.map(renderUpdateNoteInline).join('<br>') + '</div>');
+        paragraph = [];
+      }
+      function flushCode() {
+        while (codeLines.length && !codeLines[codeLines.length - 1].trim()) codeLines.pop();
+        while (codeLines.length && !codeLines[0].trim()) codeLines.shift();
+        if (codeLines.length) html.push('<pre class="wbs-update-notes-pre">' + escAttr(codeLines.join('\n')) + '</pre>');
+        codeLines = [];
+      }
+      for (var i = 0; i < lines.length; i++) {
+        var rawLine = lines[i];
+        var line = rawLine.trim();
+        if (/^```/.test(line)) {
+          if (inCode) { flushCode(); inCode = false; } else { flushParagraph(); inCode = true; }
+          continue;
+        }
+        if (inCode) {
+          codeLines.push(rawLine.replace(/\s+$/, ''));
+          continue;
+        }
+        if (!line) {
+          flushParagraph();
+          continue;
+        }
+        if (/^([-*_])\1{2,}$/.test(line)) {
+          flushParagraph();
+          continue;
+        }
+        var heading = /^(#{1,6})\s+(.*)$/.exec(line);
+        if (heading) {
+          flushParagraph();
+          var headingText = heading[2].trim();
+          // 一级标题通常就是版本号，卡片标题已显示版本，不重复占一行。
+          if (heading[1].length === 1 && /^v?\d+(?:\.\d+)+$/i.test(headingText)) continue;
+          if (isUpdateNoteNoise(headingText)) continue;
+          var headingClass = 'wbs-update-notes-heading' + (/^(安全)?警告$/.test(headingText) ? ' wbs-update-notes-heading-warn' : '');
+          html.push('<div class="' + headingClass + '">' + renderUpdateNoteInline(headingText) + '</div>');
+          continue;
+        }
+        var bulletMatch = /^[-*+]\s+(.*)$/.exec(line);
+        if (bulletMatch) {
+          flushParagraph();
+          var itemText = bulletMatch[1].trim();
+          if (isUpdateNoteNoise(itemText)) continue;
+          html.push('<div class="wbs-update-notes-item">' + renderUpdateNoteInline(itemText) + '</div>');
+          continue;
+        }
+        var orderedMatch = /^(\d+)[.)]\s+(.*)$/.exec(line);
+        if (orderedMatch) {
+          flushParagraph();
+          var orderedText = orderedMatch[2].trim();
+          if (isUpdateNoteNoise(orderedText)) continue;
+          html.push('<div class="wbs-update-notes-item wbs-update-notes-ordered"><span class="wbs-update-notes-index">' + orderedMatch[1] + '.</span>' + renderUpdateNoteInline(orderedText) + '</div>');
+          continue;
+        }
+        var quoteMatch = /^>\s?(.*)$/.exec(line);
+        if (quoteMatch) {
+          flushParagraph();
+          if (isUpdateNoteNoise(quoteMatch[1])) continue;
+          html.push('<div class="wbs-update-notes-quote">' + renderUpdateNoteInline(quoteMatch[1]) + '</div>');
+          continue;
+        }
+        if (isUpdateNoteNoise(line)) continue;
+        paragraph.push(line);
+      }
+      if (inCode) flushCode();
+      flushParagraph();
+      return html.join('');
+    }
     // 手动下载兜底：下载/校验/安装或检查失败时，一键用系统浏览器打开对应 Release 页。
     // 只认 github.com / gitee.com 的 https 地址，避免把任意 URL 交给系统浏览器。
     var DEFAULT_UPDATE_RELEASE_URL = 'https://gitee.com/M87monster/workdaddy-M87/releases';
@@ -35591,11 +35708,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         }
         var notes = aboutPane.querySelector('#wbs-update-notes');
         if (notes) {
-          var noteLines = (d.notes || '').split('\n').map(function (l) {
-            return l.trim().replace(/^[-*+]\s*/, '').replace(/^#+\s*/, '');
-          }).filter(function (l) {
-            return l && !/^SHA-?256[:：]/i.test(l) && !/^[a-f0-9]{64}\s/i.test(l) && !/^https?:\/\//i.test(l) && !/full changelog/i.test(l);
-          });
           var metaLines = [];
           var published = formatUpdateDate(d.publishedAt);
           if (published) metaLines.push('发布时间 ' + published);
@@ -35604,7 +35716,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           var sizeText = formatUpdateSize(d.assetSize);
           if (sizeText) assetMeta.push(sizeText);
           if (assetMeta.length) metaLines.push('安装包 ' + assetMeta.join(' '));
-          notes.textContent = metaLines.concat(noteLines).join('\n') || '有新版本可用 点击更新';
+          var notesHtml = renderUpdateNotesHtml(d.notes || '', metaLines);
+          if (notesHtml) {
+            notes.innerHTML = notesHtml;
+          } else {
+            notes.textContent = '有新版本可用 点击更新';
+          }
         }
       }).catch(function (e) {
         finishCheck();
@@ -46083,6 +46200,21 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // 版本说明逐条累积后很长：最多完整显示 10 行（12px × 1.6 × 10 = 192px），超出部分改为框内滚动，
     // 避免更新卡片把关于页其余内容一路顶下去。
     '.wbs-update-notes{font-size:12px;line-height:1.6;color:var(--wb-color-text-secondary,#666);white-space:pre-wrap;max-height:192px;overflow-y:auto;overscroll-behavior:contain;overflow-wrap:anywhere;padding-right:2px;scrollbar-width:thin;margin-bottom:10px}',
+    '.wbs-update-notes-meta{font-size:12px;line-height:1.5;color:var(--wb-icon-tertiary,#999);margin-bottom:6px}',
+    '.wbs-update-notes-heading{font-size:12px;font-weight:600;color:var(--wb-color-text-primary,#1f1f1f);margin:6px 0 3px}',
+    '.wbs-update-notes-heading:first-child{margin-top:0}',
+    '.wbs-update-notes-heading-warn{color:var(--wb-color-danger,#d4380d)}',
+    '.wbs-update-notes-item{position:relative;padding-left:11px;margin:2px 0}',
+    '.wbs-update-notes-item::before{content:"";position:absolute;left:2px;top:.62em;width:4px;height:4px;border-radius:50%;background:currentColor;opacity:.55}',
+    '.wbs-update-notes-ordered{padding-left:17px}',
+    '.wbs-update-notes-ordered::before{display:none}',
+    '.wbs-update-notes-index{position:absolute;left:0;font-variant-numeric:tabular-nums}',
+    '.wbs-update-notes-line{margin:2px 0}',
+    '.wbs-update-notes-quote{margin:3px 0;padding-left:8px;border-left:2px solid color-mix(in srgb,currentColor 25%,transparent)}',
+    '.wbs-update-notes-strong{font-weight:600;color:var(--wb-color-text-primary,#1f1f1f)}',
+    '.wbs-update-notes-code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;padding:0 3px;border-radius:4px;background:color-mix(in srgb,currentColor 10%,transparent)}',
+    '.wbs-update-notes-pre{margin:3px 0;padding:6px 8px;border-radius:6px;background:color-mix(in srgb,currentColor 8%,transparent);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}',
+    '.wbs-update-notes-link{color:inherit;text-decoration:underline;text-underline-offset:2px}',
     '.wbs-update-actions{display:flex;align-items:center;gap:10px;min-width:0}',
     '.wbs-update-manual-btn{font-size:12px;line-height:1.5;font-weight:500;color:var(--wb-color-text-primary,#1f1f1f);background:var(--wb-color-bg-secondary,rgba(128,128,128,.12));border:1px solid color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 16%,transparent);padding:5px 12px;border-radius:8px;cursor:pointer;flex:none;white-space:nowrap}',
     '.wbs-update-btn{font-size:12px;font-weight:600;color:var(--wb-button-primary-fg,#fff);background:var(--wb-button-primary-bg,#1f1f1f);border:none;padding:6px 10px;border-radius:8px;cursor:pointer;transition:opacity .15s;flex:0 0 112px;min-width:112px;box-sizing:border-box;white-space:nowrap}',
