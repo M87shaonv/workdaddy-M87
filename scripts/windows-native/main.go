@@ -910,7 +910,7 @@ func matchingWorkBuddyProcessesForTarget(profile string, target workBuddyTarget)
 			}
 		}
 		pathMatches := target.Binary == "" || (record.Path != "" &&
-			samePath(filepath.Dir(record.Path), filepath.Dir(target.Binary)) &&
+			withinInstallRoot(filepath.Dir(record.Path), filepath.Dir(target.Binary)) &&
 			strings.EqualFold(filepath.Base(record.Path), record.Name))
 		identityMatches := target.Binary != "" || codeBuddyBinaryMatches(profile, record.Path)
 		if nameMatches && pathMatches && identityMatches {
@@ -926,6 +926,23 @@ func matchingWorkBuddyProcesses(profile string) ([]processRecord, error) {
 
 func samePath(left, right string) bool {
 	return strings.EqualFold(filepath.Clean(left), filepath.Clean(right))
+}
+
+// withinInstallRoot 判断目录是否位于安装根目录内（含根目录自身）。
+// 官方安装版采用 Squirrel 版本化布局：根目录 WorkBuddy.exe 只是启动桩，
+// 实际运行的实体进程在 versions/<版本>/WorkBuddy-app.exe，直接用同目录比较
+// 会把已运行的宿主误判为未运行，导致每次启动都重复拉起一个客户端。
+func withinInstallRoot(dir, installRoot string) bool {
+	dir = filepath.Clean(dir)
+	root := filepath.Clean(installRoot)
+	if strings.EqualFold(dir, root) {
+		return true
+	}
+	prefix := root
+	if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+		prefix += string(filepath.Separator)
+	}
+	return strings.HasPrefix(strings.ToLower(dir), strings.ToLower(prefix))
 }
 
 func readPID(path string) int {

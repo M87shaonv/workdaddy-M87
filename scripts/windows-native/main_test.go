@@ -335,6 +335,28 @@ func TestStandaloneWindowPrefsRememberSizeAndMaximized(t *testing.T) {
 	}
 }
 
+func TestWithinInstallRoot(t *testing.T) {
+	root := `C:\Users\Administrator\AppData\Local\Programs\WorkBuddy`
+	cases := []struct {
+		dir  string
+		want bool
+	}{
+		{root, true},
+		{root + `\`, true},
+		{root + `\versions\5.13.2`, true},
+		{root + `\versions\5.14.0`, true},
+		{`c:\users\administrator\appdata\local\programs\workbuddy\versions\5.13.2`, true},
+		{root + `-Other`, false},
+		{`C:\Users\Administrator\AppData\Local\Programs\WorkBuddyCN`, false},
+		{`C:\Other\versions\5.13.2`, false},
+	}
+	for _, item := range cases {
+		if got := withinInstallRoot(item.dir, root); got != item.want {
+			t.Errorf("withinInstallRoot(%q, %q) = %v, want %v", item.dir, root, got, item.want)
+		}
+	}
+}
+
 func TestPanelNavigationURLCarriesTicket(t *testing.T) {
 	dir := t.TempDir()
 	base := "http://127.0.0.1:47832/panel"
