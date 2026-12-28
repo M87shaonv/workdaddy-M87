@@ -570,6 +570,12 @@ func standaloneWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		} else {
 			saveStandaloneWindowSize(standaloneWindowProfile)
 		}
+		// 常驻托盘：点关闭只隐藏窗口、进程继续驻留，从托盘或快捷方式均可唤出；
+		// 只有托盘右键「退出」才真正结束进程。
+		if !trayExiting {
+			procShowWindow.Call(hwnd, swHide)
+			return 0
+		}
 	}
 	var result uintptr
 	if standaloneOriginalProc == 0 {
@@ -762,8 +768,14 @@ func activateExistingStandaloneWindow(profile string) {
 	if hwnd == 0 {
 		return
 	}
-	// 只有最小化时才恢复；正常或最大化窗口直接拉到前台，避免把用户最大化或调大的窗口还原成默认大小
-	if iconic, _, _ := procIsIconic.Call(hwnd); iconic != 0 {
+	// 托盘隐藏态先恢复显示，保持上次的最大化状态
+	if visible, _, _ := procIsWindowVisible.Call(hwnd); visible == 0 {
+		procShowWindow.Call(hwnd, swShowNormal)
+		if prefs, ok := loadStandaloneWindowPrefs(profile); ok && prefs.Maximized {
+			procShowWindow.Call(hwnd, swMaximize)
+		}
+	} else if iconic, _, _ := procIsIconic.Call(hwnd); iconic != 0 {
+		// 只有最小化时才恢复；正常或最大化窗口直接拉到前台，避免把用户最大化或调大的窗口还原成默认大小
 		procShowWindow.Call(hwnd, swRestore)
 	}
 	procSetForegroundWindow.Call(hwnd)
@@ -1073,6 +1085,11 @@ func runStandaloneAppWindow(appDir, profile string) int {
 		done := make(chan struct{})
 		defer close(done)
 		go watchWindowTheme(hwnd, url, initialTheme, done)
+		// 注册常驻托盘图标：关闭窗口后进程驻留，可从托盘唤出面板或退出
+		defer removeTrayIcon()
+		if icon := trayIconFromExecutable(); icon != 0 {
+			registerTrayIcon(icon, productName(profile))
+		}
 	}
 	w.Navigate(panelNavigationURL(dir, url))
 	w.Run()
