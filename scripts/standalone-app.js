@@ -395,7 +395,9 @@ html[data-wbs-lite="1"][data-wbs-theme-id="nebula"] #wdd-titlebar{background:#0a
   var action = (typeof window.wddWindowAction === 'function') ? window.wddWindowAction : null;
   function call(name) {
     if (!action) return null;
-    try { return action(name, ''); } catch (_) { return null; }
+    // 只传 action 一个参数：5.2.0.23 启动器的绑定只接受 1 个参数 新启动器为变参兼容
+    // 运行时更新只替换脚本 多传参数会被旧启动器拒绝为 function arguments mismatch
+    try { return action(name); } catch (_) { return null; }
   }
   if (bar) {
     var dragState = null;

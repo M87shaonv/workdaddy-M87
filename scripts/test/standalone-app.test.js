@@ -384,6 +384,8 @@ test('独立应用已删除悬浮工具列 版本号显示在原生标题栏', (
   assert.ok(titleHtml.includes('html.wdd-native-titlebar body[data-wdd-standalone="1"] .wbs-root{top:36px !important;height:calc(100vh - 36px) !important}'), '面板内容铺满窗口 扣除 36px 自绘标题栏');
   // 面板窗口是系统原生可缩放窗口：标题栏与边缘命中交由启动器处理 页面不再绘制缩放把手或用固定大窗模拟几何
   assert.ok(titleHtml.includes('wddWindowAction') && titleHtml.includes('wdd-native-titlebar') && !titleHtml.includes('id="wdd-robot"') && !titleHtml.includes('wdd-resize-handles'), '面板页不再包含机器人小窗内容与页面缩放把手');
+  // 窗口操作只传一个参数：5.2.0.23 启动器只接受 1 个参数 运行时更新后仍沿用旧启动器 多传会被拒绝为 function arguments mismatch
+  assert.ok(titleHtml.includes('try { return action(name); }') && !titleHtml.includes("action(name, '')"), '标题栏窗口操作单参数调用 兼容旧版启动器');
   assert.ok(!titleHtml.includes('panel-drag-start') && !titleHtml.includes('panel-resize-start') && !titleHtml.includes('__wddSetGeometry') && !titleHtml.includes('wddGeometry'), '页面不再承担拖动缩放与几何计算');
   // 背景蒙版 / 背景毛玻璃设置行样式：标题说明与百分比一行 滑杆独占下一行 带填充进度
   const injectSrcForSlider = fs.readFileSync(path.join(ROOT, 'inject.js'), 'utf8');
